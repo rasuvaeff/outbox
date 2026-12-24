@@ -13,3 +13,4 @@
 /tests export-ignore
 /benchmarks export-ignore
 /Makefile export-ignore
+/build export-ignore
