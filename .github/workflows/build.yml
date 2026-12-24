@@ -24,7 +24,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -72,6 +72,13 @@ jobs:
             echo "mutation=true" >> "$GITHUB_OUTPUT"
           fi
 
+  # Not gated on 'changes' like the other jobs below: when a matrix job's own
+  # `if` is false, GitHub Actions skips it as ONE unit and posts a single
+  # check run named literally "PHP ${{ matrix.php }}" (the unexpanded
+  # template), never the per-version names ("PHP 8.3" etc.) that branch
+  # protection requires. Those required checks then sit in Pending forever
+  # and the PR is permanently unmergeable. Non-matrix jobs don't have this
+  # problem, so they stay gated.
   build:
     name: PHP ${{ matrix.php }}
     runs-on: ubuntu-latest
@@ -87,22 +94,26 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
         with:
           php-version: ${{ matrix.php }}
           coverage: none
           extensions: json, mbstring
           tools: composer:v2
 
+      - name: Resolve the Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Composer dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.composer/cache
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-${{ runner.os }}-${{ hashFiles('**/composer.json') }}
           restore-keys: composer-${{ runner.os }}-
 
@@ -144,22 +155,26 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
         with:
           php-version: '8.3'
           coverage: none
           extensions: json, mbstring
           tools: composer:v2
 
+      - name: Resolve the Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Composer dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.composer/cache
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-${{ runner.os }}-${{ hashFiles('**/composer.json') }}
           restore-keys: composer-${{ runner.os }}-
 
@@ -177,22 +192,26 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
         with:
           php-version: '8.4'
           coverage: pcov
           extensions: json, mbstring
           tools: composer:v2
 
+      - name: Resolve the Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Composer dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.composer/cache
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-${{ runner.os }}-${{ hashFiles('**/composer.json') }}
           restore-keys: composer-${{ runner.os }}-
 
@@ -231,25 +250,29 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
         with:
           # roave compares the two revisions' sources statically, so one PHP
           # version is enough; 8.5 is the newest it installs on (~8.4 || ~8.5).
           php-version: '8.5'
           coverage: none
-          extensions: json, bcmath, intl, mbstring
+          extensions: json, mbstring, bcmath, intl
           tools: composer:v2
+
+      - name: Resolve the Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Composer dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.composer/cache
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-${{ runner.os }}-${{ hashFiles('**/composer.json') }}
           restore-keys: composer-${{ runner.os }}-
 
@@ -257,10 +280,68 @@ jobs:
         run: composer install --no-interaction --no-progress --prefer-dist
 
       - name: Backward compatibility check
+        # Real breaks pass only across an intentional compatibility boundary:
+        # a higher major after 1.0, or a higher minor while the package is
+        # still below 1.0. The top version heading in CHANGELOG.md declares
+        # that boundary; patch releases stay gated on a clean report.
+        #
+        # A report made up ENTIRELY of "[BC] SKIPPED: ..." lines is also a
+        # pass: SKIPPED means roave/better-reflection could not statically
+        # parse a construct (observed for enum-case and `new Expr()` default
+        # values in promoted constructor properties) - it is not a detected
+        # break. Once a class contains this pattern, EVERY future run reports
+        # the identical SKIPPED finding against ANY --from tag, including a
+        # diff against itself, so gating on it would permanently block every
+        # subsequent PR regardless of content. A single genuine
+        # "[BC] CHANGED:"/"[BC] REMOVED:"/"[BC] ADDED:" line anywhere in the
+        # report still fails the build.
         run: |
           LATEST="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-          if [ -n "$LATEST" ]; then
-            composer bc-check -- --from="$LATEST"
-          else
+          if [ -z "$LATEST" ]; then
             echo "No previous tag - skipping BC check"
+            exit 0
           fi
+          # roave installs the FROM revision's dependencies in a temp clone.
+          # Composer 2.11+ blocks advisory-affected versions during resolve, so
+          # a tag whose dependencies are now fully blocked by unpatched-forever
+          # advisories (ER-050) cannot be installed at all and the job dies
+          # before any comparison. The package's own policy.advisories.ignore-id
+          # list governs our own resolves - apply the same list to the global
+          # composer config so the FROM sandbox resolves too: the old code is
+          # only autoloaded for static analysis, nothing executes.
+          IDS="$(jq -c '.config.policy."advisories"."ignore-id" // []' composer.json)"
+          if [ "$IDS" != "[]" ]; then
+            composer config --global --json policy.advisories.ignore-id "$IDS"
+          fi
+          CODE=0
+          OUTPUT="$(composer bc-check -- --from="$LATEST" --install-development-dependencies 2>&1)" || CODE=$?
+          printf '%s\n' "$OUTPUT"
+          if [ "$CODE" -eq 0 ]; then
+            exit 0
+          fi
+          NEXT="$(grep -m1 -oE '## [0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+          LATEST_VERSION="${LATEST#v}"
+          LATEST_MAJOR="${LATEST_VERSION%%.*}"
+          LATEST_MINOR="${LATEST_VERSION#*.}"; LATEST_MINOR="${LATEST_MINOR%%.*}"
+          NEXT_MAJOR="${NEXT%%.*}"
+          NEXT_MINOR="${NEXT#*.}"; NEXT_MINOR="${NEXT_MINOR%%.*}"
+          # Only code 3 means "breaks detected". Anything else is roave itself
+          # failing (128 when it cannot clone or resolve the old tag), and a
+          # crash must never be waved through by a CHANGELOG heading or a
+          # SKIPPED-only report.
+          if [ "$CODE" -eq 3 ] && [ -n "$NEXT_MAJOR" ] && {
+            [ "$NEXT_MAJOR" -gt "$LATEST_MAJOR" ] ||
+            { [ "$LATEST_MAJOR" -eq 0 ] && [ "$NEXT_MAJOR" -eq 0 ] && [ "$NEXT_MINOR" -gt "$LATEST_MINOR" ]; }
+          }; then
+            echo "CHANGELOG declares $NEXT - an intentional compatibility boundary over $LATEST; BC breaks are expected, treating as pass."
+            exit 0
+          fi
+          if [ "$CODE" -eq 3 ]; then
+            TOTAL="$(printf '%s\n' "$OUTPUT" | { grep -cE '^\[BC\] ' || true; })"
+            SKIPPED="$(printf '%s\n' "$OUTPUT" | { grep -cE '^\[BC\] SKIPPED:' || true; })"
+            if [ "$TOTAL" -gt 0 ] && [ "$TOTAL" -eq "$SKIPPED" ]; then
+              echo "All $TOTAL finding(s) are roave/better-reflection SKIPPED entries (a static-analysis limitation, not a detected break); treating as pass."
+              exit 0
+            fi
+          fi
+          exit "$CODE"
