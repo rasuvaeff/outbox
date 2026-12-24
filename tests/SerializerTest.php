@@ -351,4 +351,14 @@ final class SerializerTest
             Assert::string($e->getMessage())->contains('Failed to serialize message: Malformed');
         }
     }
+
+    public function theClaimTokenIsNotSerialized(): void
+    {
+        $claimed = OutboxMessage::create(type: 'test', payload: '{}', id: 'msg-1')->withClaimToken('claim-1');
+
+        $json = $this->fixture->serialize($claimed);
+
+        Assert::string($json)->notContains('claim');
+        Assert::null($this->fixture->deserialize($json)->getClaimToken());
+    }
 }

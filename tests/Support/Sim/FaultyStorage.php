@@ -7,13 +7,13 @@ namespace Rasuvaeff\Outbox\Tests\Support\Sim;
 use DateTimeImmutable;
 use Rasuvaeff\Outbox\InMemoryStorage;
 use Rasuvaeff\Outbox\OutboxMessage;
-use Rasuvaeff\Outbox\RetryAwareStorageInterface;
+use Rasuvaeff\Outbox\StorageInterface;
 use Rasuvaeff\PropertyTesting\Sim\Faults;
 
 /**
  * An {@see InMemoryStorage} whose calls go through one-shot {@see Faults}.
  */
-final class FaultyStorage implements RetryAwareStorageInterface
+final class FaultyStorage implements StorageInterface
 {
     /** @var list<string> ids each lost claim reply took */
     public array $lostClaims = [];
@@ -30,15 +30,27 @@ final class FaultyStorage implements RetryAwareStorageInterface
     }
 
     #[\Override]
-    public function findPending(array $types = [], int $limit = 1000): array
+    public function saveBatch(array $messages): void
     {
-        return $this->inner->findPending($types, $limit);
+        $this->faults->around('save', fn() => $this->inner->saveBatch($messages));
     }
 
     #[\Override]
-    public function claim(array $types = [], int $limit = 1000): array
+    public function release(OutboxMessage $message): bool
     {
-        return $this->faults->around('claim', fn(): array => $this->inner->claim($types, $limit), $this->lose(...));
+        return $this->faults->around('release', fn(): bool => $this->inner->release($message));
+    }
+
+    #[\Override]
+    public function markPublishedBatch(array $messages): void
+    {
+        $this->faults->around('markPublished', fn() => $this->inner->markPublishedBatch($messages));
+    }
+
+    #[\Override]
+    public function findPending(array $types = [], int $limit = 1000): array
+    {
+        return $this->inner->findPending($types, $limit);
     }
 
     #[\Override]
@@ -54,9 +66,9 @@ final class FaultyStorage implements RetryAwareStorageInterface
     }
 
     #[\Override]
-    public function markFailed(OutboxMessage $message): void
+    public function markFailed(OutboxMessage $message): bool
     {
-        $this->faults->around('markFailed', fn() => $this->inner->markFailed($message));
+        return $this->faults->around('markFailed', fn(): bool => $this->inner->markFailed($message));
     }
 
     #[\Override]

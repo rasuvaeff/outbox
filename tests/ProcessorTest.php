@@ -14,9 +14,9 @@ use Rasuvaeff\Outbox\ProcessingResult;
 use Rasuvaeff\Outbox\Processor;
 use Rasuvaeff\Outbox\PublisherInterface;
 use Rasuvaeff\Outbox\PublishException;
-use Rasuvaeff\Outbox\RetryAwareStorageInterface;
 use Rasuvaeff\Outbox\RetryPolicy;
 use Rasuvaeff\Outbox\StorageInterface;
+use Rasuvaeff\Outbox\Tests\Support\EagerStorage;
 use Rasuvaeff\PropertyTesting\ArbitraryInterface;
 use Rasuvaeff\PropertyTesting\Classify;
 use Rasuvaeff\PropertyTesting\Gen;
@@ -119,7 +119,7 @@ final class ProcessorTest
     /**
      * @return array{0: StorageInterface, 1: InMemoryStorage}
      */
-    private function plainStorage(): array
+    private function spiedStorage(): array
     {
         $inner = new InMemoryStorage();
 
@@ -127,13 +127,16 @@ final class ProcessorTest
     }
 
     /**
-     * @return array{0: RetryAwareStorageInterface, 1: InMemoryStorage}
+     * A storage that hands out messages still in backoff, so the readiness
+     * check in the loop is what discards them.
+     *
+     * @return array{0: StorageInterface, 1: InMemoryStorage}
      */
-    private function retryAwareStorage(): array
+    private function eagerStorage(): array
     {
         $inner = new InMemoryStorage();
 
-        return [Understudy::delegate(RetryAwareStorageInterface::class, $inner), $inner];
+        return [Understudy::delegate(StorageInterface::class, new EagerStorage($inner)), $inner];
     }
 
     public function publishesPendingMessage(): void
@@ -391,7 +394,7 @@ final class ProcessorTest
         // least once and the id is the consumer's deduplication key. Leaving it
         // Processing would be a row nothing in the API can move.
         $logger = $this->logger();
-        [$storage] = $this->plainStorage();
+        [$storage] = $this->spiedStorage();
         $processor = new Processor(
             storage: $storage,
             publisher: $this->publisher,
@@ -436,7 +439,7 @@ final class ProcessorTest
         // storage incident logged "publisher threw an unexpected exception" and
         // sent an operator to debug the wrong component.
         $logger = $this->logger();
-        [$storage] = $this->plainStorage();
+        [$storage] = $this->spiedStorage();
         $processor = new Processor(
             storage: $storage,
             publisher: $this->publisher,
@@ -471,7 +474,7 @@ final class ProcessorTest
         // symptom instead of the cause. A storage that stays down fails both
         // tries of every write.
         $logger = $this->logger();
-        [$storage] = $this->plainStorage();
+        [$storage] = $this->spiedStorage();
         $processor = new Processor(
             storage: $storage,
             publisher: $this->publisher,
@@ -487,7 +490,7 @@ final class ProcessorTest
         }
 
         $this->throwOnEveryPublish(new \RuntimeException('connection reset'));
-        when(fn() => $storage->save(Arg::any()))->throws(new \LogicException('storage is down'));
+        when(fn() => $storage->release(Arg::any()))->throws(new \LogicException('storage is down'));
 
         $thrown = null;
 
@@ -614,7 +617,7 @@ final class ProcessorTest
 
     public function skipsWhenDelayNotElapsed(): void
     {
-        [$storage] = $this->plainStorage();
+        [$storage] = $this->eagerStorage();
         $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
         $processor = new Processor(
             storage: $storage,
@@ -634,11 +637,13 @@ final class ProcessorTest
 
         $result = $processor->process();
 
-        // The storage double is a plain StorageInterface, so the batch arrives
-        // unfiltered and the loop is what discards this message.
+        // The storage hands the message out although its backoff has not
+        // elapsed, so the loop is what discards it: released, no attempt spent.
         Assert::same($result->published, 0);
         Assert::same($result->skipped, 1);
         Assert::same($storage->getById('msg-1')?->getStatus(), OutboxStatus::Pending);
+        Assert::same($storage->getById('msg-1')?->getAttempts(), 1);
+        verify(fn() => $storage->release(Arg::which('getId', 'msg-1')), times: 1);
     }
 
     /**
@@ -648,7 +653,7 @@ final class ProcessorTest
      */
     public function doesNotClaimMessagesStillWaitingOutTheirBackoff(): void
     {
-        [$storage, $innerStorage] = $this->retryAwareStorage();
+        [$storage, $innerStorage] = $this->spiedStorage();
         $processor = new Processor(
             storage: $storage,
             publisher: $this->publisher,
@@ -668,8 +673,7 @@ final class ProcessorTest
         $result = $processor->process();
 
         verify(fn() => $storage->claimReady(Arg::any(), Arg::any(), Arg::any(), Arg::any()), times: 1);
-        verify(fn() => $storage->claim(Arg::any(), Arg::any()), never: true);
-        verify(fn() => $storage->save(Arg::any()), never: true);
+        verify(fn() => $storage->release(Arg::any()), never: true);
         Assert::same($result->skipped, 0);
         Assert::same($result->published, 0);
         Assert::same($storage->getById('backing-off')?->getStatus(), OutboxStatus::Pending);
@@ -684,7 +688,7 @@ final class ProcessorTest
      */
     public function claimsExhaustedMessagesInsideTheBackoffWindow(): void
     {
-        [$storage, $innerStorage] = $this->retryAwareStorage();
+        [$storage, $innerStorage] = $this->spiedStorage();
         $processor = new Processor(
             storage: $storage,
             publisher: $this->publisher,
@@ -708,12 +712,12 @@ final class ProcessorTest
     }
 
     /**
-     * On the fallback path the loop must keep going past a message that is not
-     * ready: it is one entry in a batch, not the end of one.
+     * The loop must keep going past a message that is not ready: it is one
+     * entry in a batch, not the end of one.
      */
-    public function plainStorageBatchContinuesPastANotReadyMessage(): void
+    public function theBatchContinuesPastANotReadyMessage(): void
     {
-        [$storage] = $this->plainStorage();
+        [$storage] = $this->eagerStorage();
         $processor = new Processor(
             storage: $storage,
             publisher: $this->publisher,
@@ -742,29 +746,6 @@ final class ProcessorTest
         Assert::same($result->published, 1);
         Assert::same($storage->getById('ready')?->getStatus(), OutboxStatus::Published);
         Assert::same($storage->getById('not-ready')?->getStatus(), OutboxStatus::Pending);
-    }
-
-    public function fallsBackToPlainClaimWhenStorageIsNotRetryAware(): void
-    {
-        [$storage] = $this->plainStorage();
-        $processor = new Processor(
-            storage: $storage,
-            publisher: $this->publisher,
-            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
-            clock: $this->clock,
-        );
-
-        $storage->save(
-            OutboxMessageBuilder::create()
-                ->withId('msg-1')
-                ->withStatus(OutboxStatus::Pending)
-                ->build(),
-        );
-
-        $result = $processor->process();
-
-        Assert::same($result->published, 1);
-        Assert::same($storage->getById('msg-1')?->getStatus(), OutboxStatus::Published);
     }
 
     public function respectsBatchSize(): void
@@ -891,8 +872,8 @@ final class ProcessorTest
 
         $result = $processor->process();
 
-        // InMemoryStorage is retry-aware, so 'not-ready' never enters the
-        // batch at all — hence a skipped count of zero rather than one.
+        // InMemoryStorage applies the backoff in the claim, so 'not-ready' never
+        // enters the batch at all — hence a skipped count of zero rather than one.
         Assert::same($result->published, 1);
         Assert::same($result->skipped, 0);
         Assert::same($this->storage->getById('ready')?->getStatus(), OutboxStatus::Published);
@@ -1043,7 +1024,7 @@ final class ProcessorTest
 
     public function withoutAScopeEveryTypeIsClaimed(): void
     {
-        [$storage, $inner] = $this->plainStorage();
+        [$storage, $inner] = $this->spiedStorage();
         $this->saveTyped('a', 'order.created', $inner);
         $this->saveTyped('b', 'ab.exposure', $inner);
         $processor = new Processor(
@@ -1055,38 +1036,14 @@ final class ProcessorTest
 
         $result = $processor->process();
 
-        verify(fn() => $storage->claim([], 100), times: 1);
+        verify(fn() => $storage->claimReady(Arg::any(), 3, [], 100), times: 1);
         Assert::same($result->published, 2);
         Assert::same($this->publishedIds(), ['a', 'b']);
     }
 
-    public function aScopedProcessorClaimsOnlyItsTypesFromAPlainStorage(): void
+    public function aScopedProcessorClaimsOnlyItsTypes(): void
     {
-        [$storage, $inner] = $this->plainStorage();
-        $this->saveTyped('a', 'order.created', $inner);
-        $this->saveTyped('b', 'ab.exposure', $inner);
-        $this->saveTyped('c', 'order.paid', $inner);
-        $processor = new Processor(
-            storage: $storage,
-            publisher: $this->publisher,
-            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
-            clock: $this->clock,
-            batchSize: 7,
-            types: ['order.created', 'order.paid'],
-        );
-
-        $result = $processor->process();
-
-        verify(fn() => $storage->claim(['order.created', 'order.paid'], 7), times: 1);
-        Assert::same($result->published, 2);
-        Assert::same($this->publishedIds(), ['a', 'c']);
-        Assert::same($inner->getById('b')?->getStatus(), OutboxStatus::Pending);
-        Assert::same($inner->getById('a')?->getStatus(), OutboxStatus::Published);
-    }
-
-    public function aScopedProcessorClaimsOnlyItsTypesFromARetryAwareStorage(): void
-    {
-        [$storage, $inner] = $this->retryAwareStorage();
+        [$storage, $inner] = $this->spiedStorage();
         $this->saveTyped('a', 'order.created', $inner);
         $this->saveTyped('b', 'ab.exposure', $inner);
         $processor = new Processor(
@@ -1114,13 +1071,13 @@ final class ProcessorTest
      * @param list<string> $types every message's type, in save order
      */
     #[Property(runs: 200)]
-    public function disjointScopesPartitionTheStorage(array $types, bool $retryAware): void
+    public function disjointScopesPartitionTheStorage(array $types): void
     {
         $inner = new InMemoryStorage();
         foreach ($types as $index => $type) {
             $this->saveTyped('m' . $index, $type, $inner);
         }
-        $storage = $retryAware ? $inner : Understudy::delegate(StorageInterface::class, $inner);
+        $storage = $inner;
 
         $published = [];
         $publisher = Understudy::for(PublisherInterface::class);
@@ -1164,7 +1121,6 @@ final class ProcessorTest
     {
         return [
             'types' => Gen::arrayOf(Gen::elements(['a', 'b', 'c', 'd']), maxSize: 12),
-            'retryAware' => Gen::bool(),
         ];
     }
 
@@ -1228,9 +1184,9 @@ final class ProcessorTest
         Assert::same($this->storage->getById('msg-1')?->getAttempts(), 1);
     }
 
-    public function aTerminalFailureUsesMarkFailedNotSave(): void
+    public function aTerminalFailureUsesMarkFailedNotRelease(): void
     {
-        [$storage, $inner] = $this->plainStorage();
+        [$storage, $inner] = $this->spiedStorage();
         when(fn() => $this->publisher->publish(Arg::any()))->answers(
             fn(Invocation $call) => throw PublishException::terminal(message: '410 Gone', outboxMessage: $call->args[0]),
         );
@@ -1245,7 +1201,132 @@ final class ProcessorTest
         $processor->process();
 
         verify(fn() => $storage->markFailed(Arg::which('getId', 'msg-1')), times: 1);
-        verify(fn() => $storage->save(Arg::any()), never: true);
+        verify(fn() => $storage->release(Arg::any()), never: true);
         verify(fn() => $storage->markPublished(Arg::any()), never: true);
+    }
+
+    // --- a claim lost while the message was being delivered ----------------
+
+    /**
+     * The worker was slower than the stale threshold: its batch was released
+     * and another worker claimed it while the publisher was still working.
+     */
+    private function takeOverDuringPublish(InMemoryStorage $storage, ?\Throwable $then): void
+    {
+        when(fn() => $this->publisher->publish(Arg::any()))->answers(
+            static function (Invocation $call) use ($storage, $then): void {
+                $storage->releaseStaleClaims(new DateTimeImmutable('@4102444800'));
+                $storage->claimReady(readyThreshold: new DateTimeImmutable('@4102444800'), maxAttempts: 1000);
+
+                if ($then instanceof PublishException) {
+                    throw $then->isTerminal()
+                        ? PublishException::terminal($then->getMessage(), $call->args[0])
+                        : new PublishException($then->getMessage(), $call->args[0]);
+                }
+
+                if ($then !== null) {
+                    throw $then;
+                }
+            },
+        );
+    }
+
+    public function aRetryableFailureDoesNotTouchAMessageItsWorkerNoLongerHolds(): void
+    {
+        $logger = $this->logger();
+        $this->storage->save(OutboxMessageBuilder::create()->withId('msg-1')->withStatus(OutboxStatus::Pending)->build());
+        $this->takeOverDuringPublish($this->storage, new PublishException('timeout', OutboxMessageBuilder::create()->build()));
+        $processor = new Processor(
+            storage: $this->storage,
+            publisher: $this->publisher,
+            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
+            clock: $this->clock,
+            logger: $logger,
+        );
+
+        $result = $processor->process();
+
+        Assert::same($result->failed, 1);
+        // still the new holder's: Processing, and the lost attempt is not recorded
+        Assert::same($this->storage->getById('msg-1')?->getStatus(), OutboxStatus::Processing);
+        Assert::same($this->storage->getById('msg-1')?->getAttempts(), 0);
+        Assert::same($this->warningMessages->all(), [
+            'Failed to publish outbox message',
+            'Outbox message claim was lost before its outcome was recorded',
+        ]);
+        Assert::same($this->warningContexts->last(), ['messageId' => 'msg-1', 'attempts' => 1, 'write' => 'release']);
+    }
+
+    public function aTerminalFailureDoesNotFailAMessageItsWorkerNoLongerHolds(): void
+    {
+        $logger = $this->logger();
+        $this->storage->save(OutboxMessageBuilder::create()->withId('msg-1')->withStatus(OutboxStatus::Pending)->build());
+        $this->takeOverDuringPublish($this->storage, PublishException::terminal('410 Gone', OutboxMessageBuilder::create()->build()));
+        $processor = new Processor(
+            storage: $this->storage,
+            publisher: $this->publisher,
+            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
+            clock: $this->clock,
+            logger: $logger,
+        );
+
+        $processor->process();
+
+        Assert::same($this->storage->getById('msg-1')?->getStatus(), OutboxStatus::Processing);
+        Assert::same($this->warningMessages->last(), 'Outbox message claim was lost before its outcome was recorded');
+        Assert::same($this->warningContexts->last(), ['messageId' => 'msg-1', 'attempts' => 1, 'write' => 'markFailed']);
+    }
+
+    public function aDeliveryIsAcknowledgedEvenAfterItsClaimWasTakenOver(): void
+    {
+        $logger = $this->logger();
+        $this->storage->save(OutboxMessageBuilder::create()->withId('msg-1')->withStatus(OutboxStatus::Pending)->build());
+        $this->takeOverDuringPublish($this->storage, null);
+        $processor = new Processor(
+            storage: $this->storage,
+            publisher: $this->publisher,
+            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
+            clock: $this->clock,
+            logger: $logger,
+        );
+
+        $result = $processor->process();
+
+        Assert::same($result->published, 1);
+        Assert::same($this->storage->getById('msg-1')?->getStatus(), OutboxStatus::Published);
+        Assert::same($this->storage->getById('msg-1')?->getAttempts(), 1);
+        verify(fn() => $logger->warning(Arg::any(), Arg::any()), never: true);
+    }
+
+    public function aFailedDeliveryDoesNotBringBackAMessageDeletedMeanwhile(): void
+    {
+        $storage = $this->storage;
+        $storage->save(OutboxMessageBuilder::create()->withId('msg-1')->withAggregateId('user-1')->withStatus(OutboxStatus::Pending)->build());
+        when(fn() => $this->publisher->publish(Arg::any()))->answers(
+            static function (Invocation $call) use ($storage): never {
+                $storage->deleteByAggregate(['user-1']);
+
+                throw new PublishException('timeout', $call->args[0]);
+            },
+        );
+
+        $this->processor->process();
+
+        Assert::null($storage->getById('msg-1'));
+        Assert::count($storage, 0);
+    }
+
+    public function aSuccessfulDeliveryDoesNotBringBackAMessageDeletedMeanwhile(): void
+    {
+        $storage = $this->storage;
+        $storage->save(OutboxMessageBuilder::create()->withId('msg-1')->withAggregateId('user-1')->withStatus(OutboxStatus::Pending)->build());
+        when(fn() => $this->publisher->publish(Arg::any()))->answers(
+            static function () use ($storage): void {
+                $storage->deleteByAggregate(['user-1']);
+            },
+        );
+
+        Assert::same($this->processor->process()->published, 1);
+        Assert::count($storage, 0);
     }
 }

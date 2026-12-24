@@ -15,15 +15,18 @@ Public API:
 - `OutboxMessage` — immutable message value object with `aggregateId` support
 - `OutboxStatus` — enum: `Pending`, `Processing`, `Published`, `Failed`
 - `SerializerInterface` / `Serializer` — JSON serialization
-- `StorageInterface` — storage contract (save, claim, findPending, markPublished,
-  markFailed, getById)
+- `StorageInterface` — what the application and a worker need: `save`, `saveBatch`
+  (record), `claimReady`, `release`, `markPublished`, `markPublishedBatch`,
+  `markFailed` (worker), `findPending`, `getById`
+- `ManageableStorageInterface` — the operator's side: `stats`, `findFailed`,
+  `requeue`, `findStaleClaims`, `releaseStaleClaims`, `deleteByStatus`,
+  `deleteByAggregate`
 - `PublisherInterface` — publishing contract
 - `PublishException` — thrown on publish failure
 - `RetryPolicy` — configurable max attempts and delay, plus `readyThreshold()`
-- `RetryAwareStorageInterface` — optional `StorageInterface` extension: `claimReady()`
 - `Processor` — fetches pending messages and publishes them, returns `ProcessingResult`
 - `ProcessingResult` — published/failed/skipped counters
-- `InMemoryStorage` — test implementation of `RetryAwareStorageInterface`
+- `InMemoryStorage` — test implementation of `ManageableStorageInterface`
 
 DB storage is a separate package: `rasuvaeff/yii3-outbox-db`.
 
@@ -75,12 +78,29 @@ make release-check
 - `OutboxMessage` is `final readonly` — use `withStatus(OutboxStatus)` and
   `withAttempt(DateTimeImmutable)` for modifications (both return new instances).
 - `Processor::process()` increments attempts before publishing via `withAttempt($now)`.
-- **Retry flow**: if publish fails and `shouldRetry` returns true → `storage->save($message)`
-  (keeps status `Pending`). Otherwise `markFailed`.
+- **Retry flow**: if publish fails and `shouldRetry` returns true →
+  `storage->release($message)` (back to `Pending`). Otherwise `markFailed`.
+- **A worker's write never inserts, and `release()`/`markFailed()` are fenced by
+  the claim token.** This is the reason the package split from the old
+  `save()`-for-everything contract: an unconditional upsert let a failed
+  delivery re-create a row the application had deleted (an erasure of a
+  subject's data), and let a worker whose claim was released as stale move a
+  published message back to `Pending` or to `Failed`. Do not reintroduce a
+  `save()` call on any worker path, and do not make `release()`/`markFailed()`
+  succeed for a row they do not hold — a `false` is logged
+  (`Outbox message claim was lost before its outcome was recorded`) and the
+  message is left to its new holder. `OutboxClusterMachine` pins both
+  (`publishedIsFinal`, `forgottenStaysGone`) through the rules that reach into
+  a delivery in flight (`claimExpiresDuringPublish`, `forgottenDuringPublish`).
+- **`markPublished()` is not fenced, on purpose.** The delivery happened;
+  refusing the acknowledgement would guarantee a second delivery. It is still
+  update-only. The price is documented in the READMEs: a message re-recorded
+  under the same id while its old payload is in flight is acknowledged by that
+  delivery — new data goes under a new id.
 - **Nothing leaves `process()` in `Processing`, and nothing stays `Pending`
   without attempts left.** A message claimed with its attempts already spent is
-  failed on sight instead of being saved back as `Pending` (it would circle
-  claim → skip → save forever). A publisher throwing anything other than
+  failed on sight instead of being released back to `Pending` (it would circle
+  claim → skip → release forever). A publisher throwing anything other than
   `PublishException` is rethrown — it is a bug, not a delivery failure — but
   only after the current message is persisted per the retry policy and the rest
   of the claimed batch is released. **Every write on an aborting batch gets a
@@ -96,33 +116,31 @@ make release-check
 - `RetryPolicy::isReadyForRetry()` takes `DateTimeImmutable $now` — caller provides
   the clock, not the policy.
 - **`claimReady()` must keep taking exhausted messages.** The readiness
-  pushdown (`RetryAwareStorageInterface`) exists to stop claiming messages that
+  predicate in `claimReady()` exists to stop claiming messages that
   are still in backoff, but a message whose attempts are spent has to keep
   arriving: only `markFailed()` terminates it, and `Processor` can only fail a
   message the storage handed it. Drop the `attempts >= maxAttempts` disjunct
   and those rows stay `Pending` forever with no alert on `Failed` firing —
-  the same trap the 1.4.0 claim → skip → save fix closed, one layer down.
+  the same trap the yii3-outbox 1.4.0 claim → skip → save fix closed, one layer down.
   `RetryPolicy::readyThreshold()` is the single source of the boundary; a
   backend must never rebuild it from `delaySeconds`.
 - **The pushdown assumes a fixed delay.** `readyThreshold()` collapses the
   whole policy into one instant, which only works because the delay does not
   depend on the attempt count. If `RetryPolicy` ever grows exponential backoff,
   one threshold cannot express the predicate: either the backend computes the
-  delay per row from `attempts`, or `claimReady()` stops being usable and
-  `Processor` goes back to filtering in PHP. Do not add a growing delay without
-  deciding which.
-- **`ProcessingResult::$skipped` is `0` against a retry-aware storage.** It
-  counts messages the batch claimed and then discarded, and the point of the
-  pushdown is that there are none. A test asserting a non-zero `skipped` is
-  asserting the fallback path — use a plain `StorageInterface` double
-  (`Understudy::delegate(StorageInterface::class, new InMemoryStorage())` in
-  `ProcessorTest::plainStorage()`) for it, not `InMemoryStorage` directly,
-  which implements `RetryAwareStorageInterface`.
-- **`claim()` is what `Processor::process()` calls, not `findPending()`.** It
+  delay per row from `attempts`, or `claimReady()` needs another signature. Do not add a growing delay without
+  deciding which (`rasuvaeff/webhooks` passes a map of thresholds).
+- **`ProcessingResult::$skipped` is `0` against a correct storage.** It counts
+  messages the batch claimed and then found not ready, and `claimReady()` hands
+  out none. The check in the loop stays — time moves between the storage's
+  query and the loop. A test asserting a non-zero `skipped` needs a storage that
+  hands out messages still in backoff: `tests/Support/EagerStorage`
+  (`ProcessorTest::eagerStorage()`), not `InMemoryStorage` directly.
+- **`claimReady()` is what `Processor::process()` calls, not `findPending()`.** It
   must atomically move up to `$limit` `Pending` messages to `Processing` and
   return them, so concurrent workers never receive the same message. Every
   claimed message must end in `markPublished()`, `markFailed()` or
-  `save($msg->withStatus(Pending))` — nothing may stay `Processing`. Docs that
+  `release()` — nothing may stay `Processing`. Docs that
   show `findPending()` as a worker's fetch teach non-atomic polling; keep the
   distinction explicit in README/`llms.txt`.
 - **Claim order is `priority DESC, createdAt ASC`** (1.8.0). Strict, no aging:
@@ -138,11 +156,14 @@ make release-check
   nothing, so it is for dashboards and diagnostics, never a worker.
 - `$types` restricts to those message types (empty = all) so several consumers
   (e.g. a generic `Processor` and a ClickHouse exporter) can share one outbox.
-  Since `claim()` hands a message to exactly one caller, their type sets must not
+  Since `claimReady()` hands a message to exactly one caller, their type sets must not
   overlap, or an overlapping message reaches only the first claimer.
 - `InMemoryStorage` does not persist between requests — test use only. It
   implements `Countable` and `IteratorAggregate` alongside
-  `RetryAwareStorageInterface`.
+  `ManageableStorageInterface`, and it is the reference for the contract:
+  `outbox-testing` checks other storages against the behaviour pinned in
+  `InMemoryStorageTest`. Claim tokens are `claim-N` from a counter so that
+  simulation runs are reproducible.
 - `Outbox` and `Processor` require `Psr\Clock\ClockInterface` injection.
 - **Message id: domain id first, generator second.** `record(id: ...)` skips the
   generator entirely — that is the path that keeps republished domain events

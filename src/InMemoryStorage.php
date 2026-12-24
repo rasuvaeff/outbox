@@ -8,22 +8,43 @@ use ArrayIterator;
 use Countable;
 use DateTimeImmutable;
 use IteratorAggregate;
+use Psr\Clock\ClockInterface;
 use Traversable;
 
 /**
+ * A storage for tests and single-process tools. It follows the same contract
+ * as a database backend — update-only worker writes, claim tokens, stale
+ * claims — so code exercised against it meets the same refusals.
+ *
  * @api
  *
  * @implements IteratorAggregate<string, OutboxMessage>
  */
-final class InMemoryStorage implements RetryAwareStorageInterface, BatchAcknowledgingStorageInterface, BatchSavingStorageInterface, RequeueableStorageInterface, StatsAwareStorageInterface, IteratorAggregate, Countable
+final class InMemoryStorage implements ManageableStorageInterface, IteratorAggregate, Countable
 {
-    /** @var array<string, OutboxMessage> */
+    /** @var array<string, OutboxMessage> stored without a claim token */
     private array $messages = [];
+
+    /** @var array<string, array{token: non-empty-string, at: DateTimeImmutable}> */
+    private array $claims = [];
+
+    /** @var int<0, max> */
+    private int $claimBatches = 0;
+
+    /**
+     * @param ?ClockInterface $clock stamps claims, for {@see findStaleClaims()};
+     *                               null reads the system clock
+     */
+    public function __construct(
+        private readonly ?ClockInterface $clock = null,
+    ) {}
 
     #[\Override]
     public function save(OutboxMessage $message): void
     {
-        $this->messages[$message->getId()] = $message;
+        $id = $message->getId();
+        $this->messages[$id] = $message->getClaimToken() === null ? $message : $message->withClaimToken(null);
+        unset($this->claims[$id]);
     }
 
     #[\Override]
@@ -48,34 +69,6 @@ final class InMemoryStorage implements RetryAwareStorageInterface, BatchAcknowle
         int $limit = 1000,
     ): array {
         return $this->findByStatus(OutboxStatus::Failed, $types, $limit);
-    }
-
-    /**
-     * @param list<string> $types
-     *
-     * @return list<OutboxMessage>
-     */
-    private function findByStatus(OutboxStatus $status, array $types, int $limit): array
-    {
-        $found = [];
-
-        foreach ($this->inClaimOrder() as $message) {
-            if ($message->getStatus() !== $status) {
-                continue;
-            }
-
-            if ($types !== [] && !in_array($message->getType(), $types, strict: true)) {
-                continue;
-            }
-
-            $found[] = $message;
-
-            if (count($found) >= $limit) {
-                break;
-            }
-        }
-
-        return $found;
     }
 
     #[\Override]
@@ -124,93 +117,72 @@ final class InMemoryStorage implements RetryAwareStorageInterface, BatchAcknowle
     }
 
     #[\Override]
-    public function claim(
-        array $types = [],
-        int $limit = 1000,
-    ): array {
-        return $this->claimMatching($types, $limit, static fn(OutboxMessage $message): bool => true);
-    }
-
-    #[\Override]
     public function claimReady(
         DateTimeImmutable $readyThreshold,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
     ): array {
-        return $this->claimMatching(
-            $types,
-            $limit,
-            static function (OutboxMessage $message) use ($readyThreshold, $maxAttempts): bool {
-                if ($message->getAttempts() >= $maxAttempts) {
-                    return true;
+        // one token per call, as a database backend writes one per UPDATE; a
+        // counter keeps runs against this storage reproducible
+        $token = 'claim-' . ($this->claimBatches + 1);
+        $now = $this->now();
+        $eligible = array_filter(
+            $this->inClaimOrder(),
+            function (OutboxMessage $message) use ($readyThreshold, $maxAttempts, $types): bool {
+                if ($message->getStatus() !== OutboxStatus::Pending || !$this->hasType($message, $types)) {
+                    return false;
                 }
 
                 $lastAttemptAt = $message->getLastAttemptAt();
 
-                return $lastAttemptAt === null || $lastAttemptAt <= $readyThreshold;
+                return $message->getAttempts() >= $maxAttempts || $lastAttemptAt === null || $lastAttemptAt <= $readyThreshold;
             },
         );
-    }
-
-    /**
-     * @param list<string> $types
-     * @param callable(OutboxMessage): bool $isEligible
-     *
-     * @return list<OutboxMessage>
-     */
-    private function claimMatching(array $types, int $limit, callable $isEligible): array
-    {
         $claimed = [];
 
-        foreach ($this->inClaimOrder() as $message) {
+        foreach (\array_slice($eligible, 0, $limit) as $message) {
             $id = $message->getId();
-            if ($message->getStatus() !== OutboxStatus::Pending) {
-                continue;
-            }
-
-            if ($types !== [] && !in_array($message->getType(), $types, strict: true)) {
-                continue;
-            }
-
-            if (!$isEligible($message)) {
-                continue;
-            }
-
             $processing = $message->withStatus(OutboxStatus::Processing);
             $this->messages[$id] = $processing;
-            $claimed[] = $processing;
+            $this->claims[$id] = ['token' => $token, 'at' => $now];
+            $claimed[] = $processing->withClaimToken($token);
+        }
 
-            if (count($claimed) >= $limit) {
-                break;
-            }
+        if ($claimed !== []) {
+            $this->claimBatches++;
         }
 
         return $claimed;
     }
 
-    /**
-     * The order a database storage hands messages out in: higher priority
-     * first, then oldest first. Insertion order breaks the remaining ties, so
-     * a priority-less outbox behaves exactly as before.
-     *
-     * @return list<OutboxMessage>
-     */
-    private function inClaimOrder(): array
+    #[\Override]
+    public function release(OutboxMessage $message): bool
     {
-        $ordered = $this->messages;
-        usort(
-            $ordered,
-            static fn(OutboxMessage $a, OutboxMessage $b): int => [$b->getPriority(), $a->getCreatedAt()] <=> [$a->getPriority(), $b->getCreatedAt()],
-        );
+        $id = $message->getId();
+        $stored = $this->messages[$id] ?? null;
 
-        return $ordered;
+        if ($stored === null || $stored->getStatus() !== OutboxStatus::Processing || !$this->holdsClaim($message)) {
+            return false;
+        }
+
+        $this->messages[$id] = $message->withStatus(OutboxStatus::Pending)->withClaimToken(null);
+        unset($this->claims[$id]);
+
+        return true;
     }
 
     #[\Override]
     public function markPublished(OutboxMessage $message): void
     {
-        $this->messages[$message->getId()] = $message->withStatus(OutboxStatus::Published);
+        $id = $message->getId();
+
+        if (!isset($this->messages[$id])) {
+            return;
+        }
+
+        $this->messages[$id] = $message->withStatus(OutboxStatus::Published)->withClaimToken(null);
+        unset($this->claims[$id]);
     }
 
     #[\Override]
@@ -222,15 +194,82 @@ final class InMemoryStorage implements RetryAwareStorageInterface, BatchAcknowle
     }
 
     #[\Override]
-    public function markFailed(OutboxMessage $message): void
+    public function markFailed(OutboxMessage $message): bool
     {
-        $this->messages[$message->getId()] = $message->withStatus(OutboxStatus::Failed);
+        $id = $message->getId();
+        $stored = $this->messages[$id] ?? null;
+
+        if ($stored === null) {
+            return false;
+        }
+
+        $status = $stored->getStatus();
+        $allowed = $message->getClaimToken() === null
+            ? $status === OutboxStatus::Pending || $status === OutboxStatus::Processing
+            : $status === OutboxStatus::Processing && $this->holdsClaim($message);
+
+        if (!$allowed) {
+            return false;
+        }
+
+        $this->messages[$id] = $message->withStatus(OutboxStatus::Failed)->withClaimToken(null);
+        unset($this->claims[$id]);
+
+        return true;
     }
 
     #[\Override]
     public function getById(string $id): ?OutboxMessage
     {
         return $this->messages[$id] ?? null;
+    }
+
+    #[\Override]
+    public function findStaleClaims(
+        DateTimeImmutable $claimedBefore,
+        int $limit = 1000,
+    ): array {
+        $matching = array_filter(
+            $this->inClaimOrder(),
+            fn(OutboxMessage $message): bool => $this->isStale($message, $claimedBefore),
+        );
+
+        return \array_slice($matching, 0, $limit);
+    }
+
+    #[\Override]
+    public function releaseStaleClaims(
+        DateTimeImmutable $claimedBefore,
+        int $limit = 1000,
+    ): int {
+        $released = 0;
+
+        foreach ($this->findStaleClaims($claimedBefore, $limit) as $message) {
+            $id = $message->getId();
+            $this->messages[$id] = $message->withStatus(OutboxStatus::Pending);
+            unset($this->claims[$id]);
+            $released++;
+        }
+
+        return $released;
+    }
+
+    #[\Override]
+    public function deleteByStatus(OutboxStatus $status, ?DateTimeImmutable $olderThan = null): int
+    {
+        return $this->delete(
+            static fn(OutboxMessage $message): bool => $message->getStatus() === $status
+                && ($olderThan === null || $message->getCreatedAt() < $olderThan),
+        );
+    }
+
+    #[\Override]
+    public function deleteByAggregate(array $aggregateIds, array $types = []): int
+    {
+        return $this->delete(
+            fn(OutboxMessage $message): bool => in_array($message->getAggregateId(), $aggregateIds, strict: true)
+                && $this->hasType($message, $types),
+        );
     }
 
     #[\Override]
@@ -248,5 +287,93 @@ final class InMemoryStorage implements RetryAwareStorageInterface, BatchAcknowle
     public function clear(): void
     {
         $this->messages = [];
+        $this->claims = [];
+        $this->claimBatches = 0;
+    }
+
+    /**
+     * @param list<string> $types
+     *
+     * @return list<OutboxMessage>
+     */
+    private function findByStatus(OutboxStatus $status, array $types, int $limit): array
+    {
+        $matching = array_filter(
+            $this->inClaimOrder(),
+            fn(OutboxMessage $message): bool => $message->getStatus() === $status && $this->hasType($message, $types),
+        );
+
+        return \array_slice($matching, 0, $limit);
+    }
+
+    /**
+     * @param callable(OutboxMessage): bool $matches
+     *
+     * @return int<0, max>
+     */
+    private function delete(callable $matches): int
+    {
+        $deleted = 0;
+
+        foreach ($this->messages as $id => $message) {
+            if ($matches($message)) {
+                unset($this->messages[$id], $this->claims[$id]);
+                $deleted++;
+            }
+        }
+
+        return $deleted;
+    }
+
+    /**
+     * @param list<string> $types
+     */
+    private function hasType(OutboxMessage $message, array $types): bool
+    {
+        return $types === [] || in_array($message->getType(), $types, strict: true);
+    }
+
+    /**
+     * A copy without a token is not fenced; a copy with one must name the
+     * claim the row is held under right now.
+     */
+    private function holdsClaim(OutboxMessage $message): bool
+    {
+        $token = $message->getClaimToken();
+
+        return $token === null || ($this->claims[$message->getId()]['token'] ?? null) === $token;
+    }
+
+    private function isStale(OutboxMessage $message, DateTimeImmutable $claimedBefore): bool
+    {
+        if ($message->getStatus() !== OutboxStatus::Processing) {
+            return false;
+        }
+
+        $claim = $this->claims[$message->getId()] ?? null;
+
+        return $claim === null || $claim['at'] < $claimedBefore;
+    }
+
+    /**
+     * Higher priority first, then oldest first: the order a backend's
+     * `ORDER BY priority DESC, created_at ASC` produces.
+     *
+     * @return list<OutboxMessage>
+     */
+    private function inClaimOrder(): array
+    {
+        $ordered = $this->messages;
+        usort(
+            $ordered,
+            static fn(OutboxMessage $a, OutboxMessage $b): int => [$b->getPriority(), $a->getCreatedAt()] <=> [$a->getPriority(), $b->getCreatedAt()],
+        );
+
+        return $ordered;
+    }
+
+    private function now(): DateTimeImmutable
+    {
+        return $this->clock?->now() ?? new DateTimeImmutable();
     }
 }

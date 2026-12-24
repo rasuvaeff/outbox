@@ -12,4 +12,42 @@ The package was renamed; the code is the same.
 |---|---|
 | `Rasuvaeff\Yii3Outbox\*` | `Rasuvaeff\Outbox\*` |
 
-Class names, method signatures, status values and stored data are unchanged: no data migration is needed.
+Status values and stored data are unchanged: no data migration is needed.
+
+### The storage contract changed
+
+| Before | After |
+|---|---|
+| `RetryAwareStorageInterface`, `BatchSavingStorageInterface`, `BatchAcknowledgingStorageInterface` | part of `StorageInterface` |
+| `RequeueableStorageInterface`, `StatsAwareStorageInterface` | `ManageableStorageInterface` |
+| `StorageInterface::claim($types, $limit)` | `claimReady($readyThreshold, $maxAttempts, $types, $limit)` |
+| `$storage->save($message->withStatus(OutboxStatus::Pending))` in a worker | `$storage->release($message)` |
+| `markFailed(): void` | `markFailed(): bool` |
+| `$storage instanceof StatsAwareStorageInterface` / `RequeueableStorageInterface` | `$storage instanceof ManageableStorageInterface` |
+| `DbOutboxStorage::releaseStaleClaims()`, `findStaleClaims()`, `deleteByStatus()` reached through the concrete class | the same methods on `ManageableStorageInterface` |
+
+**If you only use `Outbox`, `Processor` and a storage package**, replacing the
+namespace and the interface names above is all there is.
+
+**If your code settles claimed messages itself** (a custom worker or exporter):
+
+- return a message with `release()`, never `save()`. `save()` now means "record
+  this message" and drops whatever claim the row carried;
+- handle `false` from `release()` and `markFailed()`: the claim was lost and
+  nothing was written. Log it and move on; do not retry;
+- keep the copies `claimReady()` returned — the claim token travels with them
+  through `withStatus()` and `withAttempt()`. A copy re-read with `getById()`
+  has no token and is not fenced.
+
+**If you implement `StorageInterface`**, see "Implementing storage" in the
+README. The rules: worker writes are update-only; `release()` and `markFailed()`
+check the token; `markPublished()` does not; `claimReady()` keeps handing out
+messages whose attempts are spent.
+
+**Behaviour to expect after the upgrade:**
+
+- a message deleted while a worker is delivering it stays deleted;
+- a worker that outlives the stale-claim threshold no longer returns a message
+  another worker already published, and the attempt it spent is not recorded;
+- `InMemoryStorage::markPublished()` / `markFailed()` on a message that was
+  never saved do nothing — tests that used them to create a row need `save()`.

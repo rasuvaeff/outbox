@@ -18,6 +18,7 @@ use Rasuvaeff\PropertyTesting\ArbitraryInterface;
 use Rasuvaeff\PropertyTesting\Classify;
 use Rasuvaeff\PropertyTesting\Gen;
 use Rasuvaeff\PropertyTesting\Property;
+use Rasuvaeff\PropertyTesting\Sim\SimClock;
 use Rasuvaeff\PropertyTesting\StateMachine\CommandSequence;
 use Rasuvaeff\PropertyTesting\StateMachine\StateMachine;
 use Testo\Assert;
@@ -267,7 +268,7 @@ final class InMemoryStorageTest
     {
         $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withStatus(OutboxStatus::Pending)->build());
 
-        $claimed = $this->fixture->claim();
+        $claimed = $this->claim();
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'a');
@@ -281,7 +282,7 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('proc')->withStatus(OutboxStatus::Processing)->build());
         $this->fixture->save(OutboxMessageBuilder::create()->withId('fail')->withStatus(OutboxStatus::Failed)->build());
 
-        Assert::same($this->fixture->claim(), []);
+        Assert::same($this->claim(), []);
     }
 
     public function claimRespectsLimit(): void
@@ -290,7 +291,7 @@ final class InMemoryStorageTest
             $this->fixture->save(OutboxMessageBuilder::create()->withId('m' . $i)->withStatus(OutboxStatus::Pending)->build());
         }
 
-        $claimed = $this->fixture->claim(limit: 2);
+        $claimed = $this->claim(limit: 2);
 
         Assert::count($claimed, 2);
         Assert::count($this->fixture->findPending(), 3);
@@ -302,7 +303,7 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('conv')->withType('ab.conversion')->build());
         $this->fixture->save(OutboxMessageBuilder::create()->withId('order')->withType('order.created')->build());
 
-        $claimed = $this->fixture->claim(types: ['ab.exposure', 'ab.conversion']);
+        $claimed = $this->claim(types: ['ab.exposure', 'ab.conversion']);
 
         Assert::same(
             array_map(
@@ -323,7 +324,7 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('urgent-old')->withPriority(10)->withCreatedAt($t0->modify('+1 second'))->build());
         $this->fixture->save(OutboxMessageBuilder::create()->withId('bulk-new')->withCreatedAt($t0->modify('+3 seconds'))->build());
 
-        $ids = array_map(static fn(OutboxMessage $message): string => $message->getId(), $this->fixture->claim(limit: 3));
+        $ids = array_map(static fn(OutboxMessage $message): string => $message->getId(), $this->claim(limit: 3));
 
         Assert::same($ids, ['urgent-old', 'urgent-new', 'bulk-old']);
         Assert::same($this->fixture->findPending()[0]->getId(), 'bulk-new');
@@ -355,7 +356,7 @@ final class InMemoryStorageTest
             $this->fixture->save(OutboxMessageBuilder::create()->withId('m' . $index)->withPriority($priority)->withCreatedAt($t0->modify(sprintf('+%d seconds', $offset)))->build());
         }
 
-        $claimed = $this->fixture->claim(limit: $limit);
+        $claimed = $this->claim(limit: $limit);
         $keys = array_map(static fn(OutboxMessage $message): array => [-$message->getPriority(), $message->getCreatedAt()->getTimestamp()], $claimed);
         $sorted = $keys;
         sort($sorted);
@@ -382,8 +383,8 @@ final class InMemoryStorageTest
     {
         $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withStatus(OutboxStatus::Pending)->build());
 
-        $this->fixture->claim();
-        $second = $this->fixture->claim();
+        $this->claim();
+        $second = $this->claim();
 
         Assert::same($second, []);
     }
@@ -393,7 +394,7 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('pub')->withStatus(OutboxStatus::Published)->build());
         $this->fixture->save(OutboxMessageBuilder::create()->withId('pending')->withStatus(OutboxStatus::Pending)->build());
 
-        $claimed = $this->fixture->claim();
+        $claimed = $this->claim();
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'pending');
@@ -404,7 +405,7 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('other')->withType('order.created')->build());
         $this->fixture->save(OutboxMessageBuilder::create()->withId('exp')->withType('ab.exposure')->build());
 
-        $claimed = $this->fixture->claim(types: ['ab.exposure']);
+        $claimed = $this->claim(types: ['ab.exposure']);
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'exp');
@@ -764,5 +765,381 @@ final class InMemoryStorageTest
             Gen::map(Gen::intBetween(0, 4), static fn(int $index): FailCommand => new FailCommand($index)),
             Gen::map(Gen::intBetween(0, 4), static fn(int $index): RequeueCommand => new RequeueCommand($index)),
         ]))];
+    }
+
+    // --- claim tokens and fenced worker writes ------------------------------
+
+    public function claimStampsEveryMessageOfACallWithOneToken(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('b')->build());
+
+        $first = $this->claim(limit: 1);
+        $second = $this->claim();
+
+        Assert::same($first[0]->getClaimToken(), 'claim-1');
+        Assert::same($second[0]->getClaimToken(), 'claim-2');
+        Assert::same($first[0]->getStatus(), OutboxStatus::Processing);
+        // the token belongs to the copy handed out, not to the stored message
+        Assert::null($this->fixture->getById('a')?->getClaimToken());
+    }
+
+    public function anEmptyClaimDoesNotSpendAToken(): void
+    {
+        Assert::same($this->claim(), []);
+
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+
+        Assert::same($this->claim()[0]->getClaimToken(), 'claim-1');
+    }
+
+    public function releaseReturnsAClaimedMessageToPendingWithItsAttempt(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $at = new DateTimeImmutable('2026-06-01 12:00:00');
+        $claimed = $this->claim()[0]->withAttempt($at);
+
+        Assert::true($this->fixture->release($claimed));
+
+        $stored = $this->fixture->getById('a');
+        Assert::same($stored?->getStatus(), OutboxStatus::Pending);
+        Assert::same($stored?->getAttempts(), 1);
+        Assert::same($stored?->getLastAttemptAt(), $at);
+        Assert::null($stored?->getClaimToken());
+        // the claim is gone: the message can be claimed again, under a new token
+        Assert::same($this->claim()[0]->getClaimToken(), 'claim-2');
+    }
+
+    public function releaseIsRefusedOnceAnotherWorkerHoldsTheClaim(): void
+    {
+        $clock = new SimClock();
+        $storage = new InMemoryStorage($clock);
+        $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $slow = $this->claimFrom($storage)[0];
+        $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
+        $fast = $this->claimFrom($storage)[0];
+
+        Assert::false($storage->release($slow->withAttempt($clock->now())));
+        Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Processing);
+        Assert::same($storage->getById('a')?->getAttempts(), 0);
+        Assert::true($storage->release($fast));
+    }
+
+    public function releaseIsRefusedForARowThatIsNotProcessing(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $claimed = $this->claim()[0];
+        $this->fixture->markPublished($claimed);
+
+        Assert::false($this->fixture->release($claimed));
+        Assert::same($this->fixture->getById('a')?->getStatus(), OutboxStatus::Published);
+    }
+
+    public function releaseDoesNotBringBackADeletedRow(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withAggregateId('user-1')->build());
+        $claimed = $this->claim()[0];
+        $this->fixture->deleteByAggregate(['user-1']);
+
+        Assert::false($this->fixture->release($claimed));
+        Assert::null($this->fixture->getById('a'));
+    }
+
+    public function releaseWithoutATokenNeedsOnlyAProcessingRow(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $this->claim();
+        $read = $this->fixture->getById('a');
+        \assert($read !== null);
+
+        Assert::true($this->fixture->release($read));
+        Assert::false($this->fixture->release($read));
+    }
+
+    public function savingAMessageDropsItsClaim(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $claimed = $this->claim()[0];
+        // the application records the same id again while a worker holds it
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withStatus(OutboxStatus::Processing)->build());
+
+        Assert::false($this->fixture->release($claimed));
+        Assert::false($this->fixture->markFailed($claimed));
+    }
+
+    public function savingAClaimedCopyStoresItWithoutTheToken(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $claimed = $this->claim()[0];
+
+        $this->fixture->save($claimed);
+
+        Assert::null($this->fixture->getById('a')?->getClaimToken());
+    }
+
+    public function markFailedIsRefusedOnceAnotherWorkerHoldsTheClaim(): void
+    {
+        $clock = new SimClock();
+        $storage = new InMemoryStorage($clock);
+        $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $slow = $this->claimFrom($storage)[0];
+        $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
+        $fast = $this->claimFrom($storage)[0];
+
+        Assert::false($storage->markFailed($slow));
+        Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Processing);
+        Assert::true($storage->markFailed($fast->withAttempt($clock->now())));
+        Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Failed);
+        Assert::same($storage->getById('a')?->getAttempts(), 1);
+        Assert::null($storage->getById('a')?->getClaimToken());
+    }
+
+    public function markFailedWithATokenIsRefusedForAReleasedRow(): void
+    {
+        $clock = new SimClock();
+        $storage = new InMemoryStorage($clock);
+        $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $slow = $this->claimFrom($storage)[0];
+        $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
+
+        Assert::false($storage->markFailed($slow));
+        Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Pending);
+    }
+
+    #[DataProvider('markFailedWithoutATokenProvider')]
+    public function markFailedWithoutATokenFailsOnlyWhatIsStillOnItsWay(OutboxStatus $status, bool $expected): void
+    {
+        $message = OutboxMessageBuilder::create()->withId('a')->withStatus($status)->build();
+        $this->fixture->save($message);
+
+        Assert::same($this->fixture->markFailed($message), $expected);
+        Assert::same($this->fixture->getById('a')?->getStatus(), $expected ? OutboxStatus::Failed : $status);
+    }
+
+    public static function markFailedWithoutATokenProvider(): iterable
+    {
+        yield 'pending' => [OutboxStatus::Pending, true];
+        yield 'processing' => [OutboxStatus::Processing, true];
+        yield 'published' => [OutboxStatus::Published, false];
+        yield 'failed' => [OutboxStatus::Failed, false];
+    }
+
+    public function markFailedOfAnUnknownMessageIsFalse(): void
+    {
+        Assert::false($this->fixture->markFailed(OutboxMessageBuilder::create()->withId('ghost')->build()));
+        Assert::count($this->fixture, 0);
+    }
+
+    public function markPublishedLandsAfterTheClaimWasTakenOver(): void
+    {
+        $clock = new SimClock();
+        $storage = new InMemoryStorage($clock);
+        $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $slow = $this->claimFrom($storage)[0]->withAttempt($clock->now());
+        $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
+        $fast = $this->claimFrom($storage)[0];
+
+        // the slow worker did deliver: its acknowledgement is right whoever
+        // holds the row now
+        $storage->markPublished($slow);
+
+        Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Published);
+        Assert::same($storage->getById('a')?->getAttempts(), 1);
+        Assert::null($storage->getById('a')?->getClaimToken());
+        // and the new holder can no longer undo it
+        Assert::false($storage->release($fast));
+        Assert::false($storage->markFailed($fast));
+    }
+
+    public function markPublishedDoesNotCreateARow(): void
+    {
+        $this->fixture->markPublished(OutboxMessageBuilder::create()->withId('ghost')->build());
+        $this->fixture->markPublishedBatch([OutboxMessageBuilder::create()->withId('ghost-2')->build()]);
+
+        Assert::count($this->fixture, 0);
+    }
+
+    // --- the operator's side -------------------------------------------------
+
+    public function staleClaimsAreThoseMadeBeforeTheThreshold(): void
+    {
+        $clock = new SimClock();
+        $storage = new InMemoryStorage($clock);
+        $storage->save(OutboxMessageBuilder::create()->withId('old')->build());
+        $this->claimFrom($storage);
+        $threshold = $clock->now();
+        $clock->advance(60);
+        $storage->save(OutboxMessageBuilder::create()->withId('fresh')->build());
+        $this->claimFrom($storage);
+
+        Assert::same($this->ids($storage->findStaleClaims($threshold)), []);
+        Assert::same($this->ids($storage->findStaleClaims($threshold->modify('+1 second'))), ['old']);
+        Assert::same($this->ids($storage->findStaleClaims($clock->now()->modify('+1 second'))), ['old', 'fresh']);
+        Assert::same($this->ids($storage->findStaleClaims($clock->now()->modify('+1 second'), limit: 1)), ['old']);
+    }
+
+    public function aProcessingMessageWithoutAClaimOnRecordIsStale(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withStatus(OutboxStatus::Processing)->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('b')->withStatus(OutboxStatus::Pending)->build());
+
+        Assert::same($this->ids($this->fixture->findStaleClaims(new DateTimeImmutable('@0'))), ['a']);
+    }
+
+    public function staleClaimsComeInClaimOrder(): void
+    {
+        $t0 = new DateTimeImmutable('2026-06-01 12:00:00');
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('bulk')->withStatus(OutboxStatus::Processing)->withCreatedAt($t0)->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('urgent')->withStatus(OutboxStatus::Processing)->withCreatedAt($t0->modify('+1 second'))->withPriority(5)->build());
+
+        Assert::same($this->ids($this->fixture->findStaleClaims(new DateTimeImmutable('@0'))), ['urgent', 'bulk']);
+    }
+
+    public function releaseStaleClaimsPutsMessagesBackWithoutSpendingAnAttempt(): void
+    {
+        $clock = new SimClock();
+        $storage = new InMemoryStorage($clock);
+        $storage->save(OutboxMessageBuilder::create()->withId('a')->withAttempts(1)->withLastAttemptAt($clock->now()->modify('-1 hour'))->build());
+        $storage->save(OutboxMessageBuilder::create()->withId('b')->build());
+        $this->claimFrom($storage);
+        $clock->advance(60);
+        $storage->save(OutboxMessageBuilder::create()->withId('fresh')->build());
+        $this->claimFrom($storage);
+
+        Assert::same($storage->releaseStaleClaims($clock->now(), limit: 1), 1);
+        Assert::same($storage->releaseStaleClaims($clock->now()), 1);
+        Assert::same($storage->releaseStaleClaims($clock->now()), 0);
+        Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Pending);
+        Assert::same($storage->getById('a')?->getAttempts(), 1);
+        Assert::same($storage->getById('b')?->getStatus(), OutboxStatus::Pending);
+        Assert::same($storage->getById('fresh')?->getStatus(), OutboxStatus::Processing);
+    }
+
+    public function withoutAClockClaimsAreStampedWithTheSystemTime(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $this->claim();
+
+        Assert::same($this->fixture->findStaleClaims(new DateTimeImmutable('-1 minute')), []);
+        Assert::same($this->ids($this->fixture->findStaleClaims(new DateTimeImmutable('+1 minute'))), ['a']);
+    }
+
+    public function deleteByStatusRemovesOnlyThatStatus(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('done')->withStatus(OutboxStatus::Published)->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('dead')->withStatus(OutboxStatus::Failed)->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('waiting')->withStatus(OutboxStatus::Pending)->build());
+
+        Assert::same($this->fixture->deleteByStatus(OutboxStatus::Published), 1);
+        Assert::same($this->fixture->deleteByStatus(OutboxStatus::Published), 0);
+        Assert::null($this->fixture->getById('done'));
+        Assert::count($this->fixture, 2);
+    }
+
+    public function deleteByStatusWithAnAgeKeepsWhatWasCreatedAtOrAfterIt(): void
+    {
+        $t0 = new DateTimeImmutable('2026-06-01 12:00:00');
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('old')->withStatus(OutboxStatus::Published)->withCreatedAt($t0->modify('-1 second'))->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('edge')->withStatus(OutboxStatus::Published)->withCreatedAt($t0)->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('old-pending')->withStatus(OutboxStatus::Pending)->withCreatedAt($t0->modify('-1 hour'))->build());
+
+        Assert::same($this->fixture->deleteByStatus(OutboxStatus::Published, $t0), 1);
+        Assert::null($this->fixture->getById('old'));
+        Assert::notNull($this->fixture->getById('edge'));
+        Assert::notNull($this->fixture->getById('old-pending'));
+    }
+
+    public function deleteByAggregateRemovesEveryStatusOfTheNamedAggregates(): void
+    {
+        foreach ([OutboxStatus::Pending, OutboxStatus::Processing, OutboxStatus::Published, OutboxStatus::Failed] as $status) {
+            $this->fixture->save(OutboxMessageBuilder::create()->withId('u1-' . $status->value)->withAggregateId('user-1')->withStatus($status)->build());
+        }
+
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('u2')->withAggregateId('user-2')->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('u3')->withAggregateId('user-3')->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('none')->build());
+
+        Assert::same($this->fixture->deleteByAggregate(['user-1', 'user-2']), 5);
+        Assert::same($this->ids(iterator_to_array($this->fixture, preserve_keys: false)), ['u3', 'none']);
+    }
+
+    public function deleteByAggregateCanBeNarrowedToTypes(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('journal')->withType('http.exchange')->withAggregateId('user-1')->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('metrics')->withType('metrics.snapshot')->withAggregateId('user-1')->build());
+
+        Assert::same($this->fixture->deleteByAggregate(['user-1'], types: ['http.exchange']), 1);
+        Assert::null($this->fixture->getById('journal'));
+        Assert::notNull($this->fixture->getById('metrics'));
+    }
+
+    public function deleteByAggregateWithNoAggregatesDeletesNothing(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('none')->build());
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withAggregateId('user-1')->build());
+
+        Assert::same($this->fixture->deleteByAggregate([]), 0);
+        Assert::count($this->fixture, 2);
+    }
+
+    public function aDeletedMessageLeavesNoClaimBehind(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withAggregateId('user-1')->build());
+        $claimed = $this->claim()[0];
+        $this->fixture->deleteByAggregate(['user-1']);
+        // the same id recorded again is a new message: the old claim must not fit it
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withStatus(OutboxStatus::Processing)->build());
+
+        Assert::false($this->fixture->release($claimed));
+    }
+
+    public function clearForgetsClaimsAndRestartsTheTokenCounter(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->build());
+        $claimed = $this->claim()[0];
+        $this->fixture->clear();
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('a')->withStatus(OutboxStatus::Processing)->build());
+
+        Assert::false($this->fixture->release($claimed));
+
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('b')->build());
+
+        Assert::same($this->claim()[0]->getClaimToken(), 'claim-1');
+    }
+
+    /**
+     * @return list<OutboxMessage>
+     */
+    private function claimFrom(InMemoryStorage $storage): array
+    {
+        return $storage->claimReady(readyThreshold: new DateTimeImmutable('@4102444800'), maxAttempts: 1000);
+    }
+
+    /**
+     * @param list<OutboxMessage> $messages
+     *
+     * @return list<string>
+     */
+    private function ids(array $messages): array
+    {
+        return array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages);
+    }
+
+    /**
+     * Claims whatever is Pending, backoff aside: the threshold lies in the
+     * future, so every message qualifies.
+     *
+     * @param list<string> $types
+     *
+     * @return list<OutboxMessage>
+     */
+    private function claim(array $types = [], int $limit = 1000): array
+    {
+        return $this->fixture->claimReady(
+            readyThreshold: new DateTimeImmutable('@4102444800'),
+            maxAttempts: 1000,
+            types: $types,
+            limit: $limit,
+        );
     }
 }

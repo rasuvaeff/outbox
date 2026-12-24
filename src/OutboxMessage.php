@@ -26,6 +26,7 @@ final readonly class OutboxMessage
         private ?DateTimeImmutable $lastAttemptAt = null,
         private ?string $aggregateId = null,
         private int $priority = 0,
+        private ?string $claimToken = null,
     ) {
         if ($id === '') {
             throw new InvalidArgumentException('Message id must not be empty');
@@ -40,6 +41,10 @@ final readonly class OutboxMessage
         }
         if ($priority < self::MIN_PRIORITY || $priority > self::MAX_PRIORITY) {
             throw new InvalidArgumentException(sprintf('Priority must be between %d and %d', self::MIN_PRIORITY, self::MAX_PRIORITY));
+        }
+
+        if ($claimToken === '') {
+            throw new InvalidArgumentException('Claim token must not be empty');
         }
     }
 
@@ -114,6 +119,39 @@ final readonly class OutboxMessage
         return $this->priority;
     }
 
+    /**
+     * The token of the claim this copy was handed out under, or null for a copy
+     * that was not claimed — created, or read with `getById()` / `findPending()`.
+     *
+     * It is not part of the message: a storage stamps it in
+     * {@see StorageInterface::claimReady()} and checks it in
+     * {@see StorageInterface::release()} and {@see StorageInterface::markFailed()},
+     * and the {@see Serializer} leaves it out.
+     */
+    public function getClaimToken(): ?string
+    {
+        return $this->claimToken;
+    }
+
+    /**
+     * For a storage implementation: stamps the copy it hands out.
+     */
+    public function withClaimToken(?string $claimToken): self
+    {
+        return new self(
+            id: $this->id,
+            type: $this->type,
+            payload: $this->payload,
+            status: $this->status,
+            createdAt: $this->createdAt,
+            attempts: $this->attempts,
+            lastAttemptAt: $this->lastAttemptAt,
+            aggregateId: $this->aggregateId,
+            priority: $this->priority,
+            claimToken: $claimToken,
+        );
+    }
+
     public function withStatus(OutboxStatus $status): self
     {
         return new self(
@@ -126,6 +164,7 @@ final readonly class OutboxMessage
             lastAttemptAt: $this->lastAttemptAt,
             aggregateId: $this->aggregateId,
             priority: $this->priority,
+            claimToken: $this->claimToken,
         );
     }
 
@@ -141,6 +180,7 @@ final readonly class OutboxMessage
             lastAttemptAt: $at,
             aggregateId: $this->aggregateId,
             priority: $this->priority,
+            claimToken: $this->claimToken,
         );
     }
 

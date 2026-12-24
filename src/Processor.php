@@ -46,8 +46,8 @@ final readonly class Processor
     /**
      * Publishes one claimed batch.
      *
-     * Every message the batch claimed leaves `Processing`: published, saved
-     * back as `Pending` for a later retry, or marked `Failed` once the
+     * Every message the batch claimed leaves `Processing`: published, released
+     * back to `Pending` for a later retry, or marked `Failed` once the
      * {@see RetryPolicy} has no attempts left. That holds for the exceptional
      * path too — whatever aborts the batch, the message it was on gets its
      * outcome recorded (an attempt that started counts) and the messages it
@@ -85,9 +85,9 @@ final readonly class Processor
 
             try {
                 // Attempts already spent: this message is not waiting for
-                // anything, it is done. Saving it back as Pending — which a
+                // anything, it is done. Releasing it back to Pending — which a
                 // plain isReadyForRetry() check does — makes it circle claim ->
-                // skip -> save forever, invisible to an alert watching Failed.
+                // skip -> release forever, invisible to an alert watching Failed.
                 if (!$this->retryPolicy->shouldRetry($message)) {
                     $this->terminateExhausted($message);
                     $failed++;
@@ -96,7 +96,7 @@ final readonly class Processor
                 }
 
                 if (!$this->retryPolicy->isReadyForRetry($message, $now)) {
-                    $this->storage->save($message->withStatus(OutboxStatus::Pending));
+                    $this->giveBack($message);
                     $skipped++;
 
                     continue;
@@ -123,9 +123,9 @@ final readonly class Processor
                         // The publisher knows no retry can fix this; spending
                         // the remaining attempts would only delay the alert.
                         $settle = function () use ($attempted): void {
-                            $this->storage->markFailed($attempted);
+                            $this->fail($attempted);
                         };
-                        $this->storage->markFailed($message);
+                        $this->fail($message);
                     } else {
                         $this->persistFailure($message);
                     }
@@ -204,16 +204,12 @@ final readonly class Processor
      */
     private function claimBatch(DateTimeImmutable $now): array
     {
-        if ($this->storage instanceof RetryAwareStorageInterface) {
-            return $this->storage->claimReady(
-                readyThreshold: $this->retryPolicy->readyThreshold($now),
-                maxAttempts: $this->retryPolicy->getMaxAttempts(),
-                types: $this->types,
-                limit: $this->batchSize,
-            );
-        }
-
-        return $this->storage->claim(types: $this->types, limit: $this->batchSize);
+        return $this->storage->claimReady(
+            readyThreshold: $this->retryPolicy->readyThreshold($now),
+            maxAttempts: $this->retryPolicy->getMaxAttempts(),
+            types: $this->types,
+            limit: $this->batchSize,
+        );
     }
 
     /**
@@ -222,12 +218,12 @@ final readonly class Processor
     private function persistFailure(OutboxMessage $message): void
     {
         if ($this->retryPolicy->shouldRetry($message)) {
-            $this->storage->save($message->withStatus(OutboxStatus::Pending));
+            $this->giveBack($message);
 
             return;
         }
 
-        $this->storage->markFailed($message);
+        $this->fail($message);
     }
 
     /**
@@ -300,7 +296,7 @@ final readonly class Processor
     private function putBack(OutboxMessage $message): void
     {
         if ($this->retryPolicy->shouldRetry($message)) {
-            $this->storage->save($message->withStatus(OutboxStatus::Pending));
+            $this->giveBack($message);
 
             return;
         }
@@ -315,6 +311,35 @@ final readonly class Processor
             'attempts' => $message->getAttempts(),
         ]);
 
-        $this->storage->markFailed($message);
+        $this->fail($message);
+    }
+
+    /**
+     * Returns a claimed message to `Pending`. A refusal means the claim is no
+     * longer this worker's — released as stale and taken over, or the row was
+     * deleted or re-recorded — so there is nothing left to do with the message
+     * here but say so.
+     */
+    private function giveBack(OutboxMessage $message): void
+    {
+        if (!$this->storage->release($message)) {
+            $this->logLostClaim($message, 'release');
+        }
+    }
+
+    private function fail(OutboxMessage $message): void
+    {
+        if (!$this->storage->markFailed($message)) {
+            $this->logLostClaim($message, 'markFailed');
+        }
+    }
+
+    private function logLostClaim(OutboxMessage $message, string $write): void
+    {
+        $this->logger->warning('Outbox message claim was lost before its outcome was recorded', [
+            'messageId' => $message->getId(),
+            'attempts' => $message->getAttempts(),
+            'write' => $write,
+        ]);
     }
 }

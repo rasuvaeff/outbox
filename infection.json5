@@ -8,6 +8,7 @@
         "summary": "build/infection-summary.log"
     },
     "testFramework": "testo",
+    "testFrameworkOptions": "--suite=Unit",
     // Measured 2026-11-01 with --with-uncovered: 362 mutants, 31 ignored, overall MSI 99%.
     // 1 equivalent mutant remains (RetryPolicy delay concat: '+' . $s . ' seconds'
     // vs "$s seconds" — both are valid PHP relative-time formats).

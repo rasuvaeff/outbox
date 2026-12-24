@@ -11,6 +11,7 @@ use Rasuvaeff\PropertyTesting\Classify;
 use Rasuvaeff\PropertyTesting\Gen;
 use Rasuvaeff\PropertyTesting\Property;
 use Rasuvaeff\PropertyTesting\StateMachine\RuleSequence;
+use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Test;
 
@@ -34,7 +35,10 @@ final class ProcessorSimulationTest
         \assert($machine instanceof OutboxClusterMachine);
         Classify::when($machine->faults->fired() !== [], label: 'a storage fault fired');
         Classify::when($machine->publisher->delivered->duplicates() !== [], label: 'a message delivered twice');
+        Classify::when($machine->forgotten !== [], label: 'a message was erased');
         $machine->drain();
+
+        Assert::same($machine->unsettled(), []);
     }
 
     /** @return array<string, ArbitraryInterface> */

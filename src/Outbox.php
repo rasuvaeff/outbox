@@ -61,9 +61,10 @@ final readonly class Outbox
     }
 
     /**
-     * Records several messages, in one write when the storage is a
-     * {@see BatchSavingStorageInterface} and one {@see StorageInterface::save()}
-     * per message otherwise. Same transactional contract as {@see record()}.
+     * Records several messages through {@see StorageInterface::saveBatch()} —
+     * one write where the backend can. Same transactional contract as
+     * {@see record()}. New messages only: an id the storage already holds is
+     * the backend's error.
      *
      * Every message carries the same `createdAt`: the clock is read once, so
      * the batch is one moment in the outbox's history, as it was one moment
@@ -86,13 +87,7 @@ final readonly class Outbox
             $messages[] = $this->draft($draft, $now);
         }
 
-        if ($this->storage instanceof BatchSavingStorageInterface) {
-            $this->storage->saveBatch($messages);
-        } else {
-            foreach ($messages as $message) {
-                $this->storage->save($message);
-            }
-        }
+        $this->storage->saveBatch($messages);
 
         return $messages;
     }
@@ -103,23 +98,23 @@ final readonly class Outbox
      *
      * A message that stopped being `Failed` between the lookup and the
      * requeue is skipped and not counted; see
-     * {@see RequeueableStorageInterface::requeue()}.
+     * {@see ManageableStorageInterface::requeue()}.
      *
      * @param list<string> $types restrict to these message types; empty = all types
      *
      * @return int<0, max>
      *
-     * @throws LogicException when the storage is not a {@see RequeueableStorageInterface}
+     * @throws LogicException when the storage is not a {@see ManageableStorageInterface}
      */
     public function requeueFailed(
         array $types = [],
         int $limit = 1000,
     ): int {
-        if (!$this->storage instanceof RequeueableStorageInterface) {
+        if (!$this->storage instanceof ManageableStorageInterface) {
             throw new LogicException(sprintf(
                 'Storage %s cannot requeue: it does not implement %s',
                 $this->storage::class,
-                RequeueableStorageInterface::class,
+                ManageableStorageInterface::class,
             ));
         }
 

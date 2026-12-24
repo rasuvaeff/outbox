@@ -54,7 +54,7 @@ final readonly class RetryPolicy
      * backend filtering on this threshold selects exactly the messages the
      * per-message check would have accepted.
      *
-     * @see RetryAwareStorageInterface::claimReady()
+     * @see StorageInterface::claimReady()
      */
     public function readyThreshold(DateTimeImmutable $now): DateTimeImmutable
     {

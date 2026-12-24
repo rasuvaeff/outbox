@@ -2,7 +2,7 @@
 name: rasuvaeff-outbox
 description: >-
   Framework-agnostic transactional outbox pattern with rasuvaeff/outbox — Outbox,
-  OutboxMessage, StorageInterface (save/claim/findPending), PublisherInterface,
+  OutboxMessage, StorageInterface (save/claimReady/release), PublisherInterface,
   Processor, RetryPolicy. Use when writing, reviewing or debugging reliable
   event publishing (DB write + message send must not diverge), outbox workers,
   or retry handling in a project that has this package installed. Storage
@@ -26,19 +26,27 @@ Namespace `Rasuvaeff\Outbox\`.
    be published twice (worker crash after publish, before `markPublished`).
    Deduplicate on the consumer side by `$message->getId()`.
 
-3. **Concurrent workers fetch via `claim()`, never `findPending()`.**
-   `claim()` atomically moves up to `$limit` `Pending` messages to
-   `Processing`; `findPending()` is a read-only view and two workers would
-   double-publish. Every claimed message MUST end in `markPublished()`,
-   `markFailed()`, or `save($msg->withStatus(OutboxStatus::Pending))` — never
-   leave a message in `Processing` indefinitely.
+3. **Concurrent workers fetch via `claimReady()`, never `findPending()`.**
+   `claimReady()` atomically moves up to `$limit` `Pending` messages to
+   `Processing` and stamps each with a claim token; `findPending()` is a
+   read-only view and two workers would double-publish. Every claimed message
+   MUST end in `markPublished()`, `markFailed()` or `release()` — never leave a
+   message in `Processing` indefinitely.
+
+   **A worker never calls `save()`.** `save()`/`saveBatch()` record a message
+   and own the row; the worker's writes are update-only, and `release()` /
+   `markFailed()` return `false` when the claim was lost (released as stale and
+   taken over, row deleted or re-recorded). A `false` is not an error to retry:
+   the message belongs to someone else now. `markPublished()` is not fenced —
+   the delivery happened.
 
 4. **Failed publish stays `Pending` while retries remain.** `Processor`
    increments attempts (`withAttempt($now)`) before publishing; on
-   `PublishException` it saves the message back as `Pending` if
+   `PublishException` it releases the message back to `Pending` if
    `RetryPolicy::shouldRetry()` allows, and calls `markFailed()` when attempts
-   are exhausted or the exception `isTerminal()` (no retry can fix it). Storage's pending lookup must return messages with
-   any attempt count — `RetryPolicy` decides readiness, not storage.
+   are exhausted or the exception `isTerminal()` (no retry can fix it). A storage's
+   `claimReady()` must keep handing out messages whose attempts are spent —
+   nothing else can fail them.
 
 5. **Pass the domain event's id when the message mirrors one.**
    `record(..., id: $domainEvent->getId())` — otherwise republishing the same
@@ -68,7 +76,7 @@ $message = $outbox->record(
     aggregateId: 'order-42', // optional
 );
 
-// Worker (cron/daemon), safe to run concurrently — uses claim():
+// Worker (cron/daemon), safe to run concurrently — uses claimReady():
 $processor = new Processor(
     storage: $storage,
     publisher: $publisher,

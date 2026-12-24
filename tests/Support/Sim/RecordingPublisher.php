@@ -23,6 +23,9 @@ final class RecordingPublisher implements PublisherInterface
 
     private ?string $armed = null;
 
+    /** @var (\Closure(OutboxMessage): void)|null */
+    private ?\Closure $during = null;
+
     public function __construct()
     {
         $this->delivered = new EffectLedger();
@@ -34,9 +37,22 @@ final class RecordingPublisher implements PublisherInterface
         $this->armed = $failure;
     }
 
+    /**
+     * One-shot: runs while the next message is being published, before the
+     * armed failure (if any) — the window in which a slow worker's claim is
+     * released, taken over, or its row deleted.
+     *
+     * @param \Closure(OutboxMessage): void $during
+     */
+    public function interrupt(\Closure $during): void
+    {
+        $this->during = $during;
+    }
+
     public function disarm(): void
     {
         $this->armed = null;
+        $this->during = null;
     }
 
     #[\Override]
@@ -45,6 +61,12 @@ final class RecordingPublisher implements PublisherInterface
         $this->calls->record($message->getId());
         $failure = $this->armed;
         $this->armed = null;
+        $during = $this->during;
+        $this->during = null;
+
+        if ($during !== null) {
+            $during($message);
+        }
 
         if ($failure === 'terminal') {
             $this->terminallyRejected[$message->getId()] = true;

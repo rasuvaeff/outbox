@@ -232,4 +232,85 @@ final class OutboxMessageTest
         Assert::same($failed->getStatus(), OutboxStatus::Failed);
         Assert::same($failed->getAttempts(), 3);
     }
+
+    public function aMessageCarriesNoClaimTokenUntilAStorageStampsIt(): void
+    {
+        $message = OutboxMessage::create(type: 'test', payload: '{}');
+        $claimed = $message->withClaimToken('claim-1');
+
+        Assert::null($message->getClaimToken());
+        Assert::same($claimed->getClaimToken(), 'claim-1');
+        Assert::notSame($claimed, $message);
+        Assert::null($claimed->withClaimToken(null)->getClaimToken());
+    }
+
+    public function theClaimTokenIsTheOnlyThingWithClaimTokenChanges(): void
+    {
+        $message = new OutboxMessage(
+            id: 'msg-1',
+            type: 'order.created',
+            payload: '{"a":1}',
+            status: OutboxStatus::Processing,
+            createdAt: new DateTimeImmutable('2026-06-01 12:00:00'),
+            attempts: 2,
+            lastAttemptAt: new DateTimeImmutable('2026-06-01 12:05:00'),
+            aggregateId: 'order-1',
+            priority: 7,
+        );
+
+        $claimed = $message->withClaimToken('claim-9');
+
+        Assert::same($claimed->getId(), 'msg-1');
+        Assert::same($claimed->getType(), 'order.created');
+        Assert::same($claimed->getPayload(), '{"a":1}');
+        Assert::same($claimed->getStatus(), OutboxStatus::Processing);
+        Assert::same($claimed->getCreatedAt(), $message->getCreatedAt());
+        Assert::same($claimed->getAttempts(), 2);
+        Assert::same($claimed->getLastAttemptAt(), $message->getLastAttemptAt());
+        Assert::same($claimed->getAggregateId(), 'order-1');
+        Assert::same($claimed->getPriority(), 7);
+    }
+
+    public function theClaimTokenSurvivesAStatusChangeAndAnAttempt(): void
+    {
+        $claimed = OutboxMessage::create(type: 'test', payload: '{}')->withClaimToken('claim-1');
+
+        Assert::same($claimed->withStatus(OutboxStatus::Pending)->getClaimToken(), 'claim-1');
+        Assert::same($claimed->withAttempt(new DateTimeImmutable())->getClaimToken(), 'claim-1');
+    }
+
+    public function aRequeuedMessageCarriesNoClaimToken(): void
+    {
+        $claimed = OutboxMessage::create(type: 'test', payload: '{}')->withClaimToken('claim-1');
+
+        Assert::null($claimed->withAttemptsReset()->getClaimToken());
+    }
+
+    public function throwsOnAnEmptyClaimToken(): void
+    {
+        Expect::exception(InvalidArgumentException::class);
+
+        new OutboxMessage(
+            id: 'msg-1',
+            type: 'test',
+            payload: '{}',
+            status: OutboxStatus::Processing,
+            createdAt: new DateTimeImmutable(),
+            claimToken: '',
+        );
+    }
+
+    public function withClaimTokenRejectsAnEmptyToken(): void
+    {
+        $message = OutboxMessage::create(type: 'test', payload: '{}');
+        $thrown = null;
+
+        try {
+            $message->withClaimToken('');
+        } catch (InvalidArgumentException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->getMessage(), 'Claim token must not be empty');
+    }
 }

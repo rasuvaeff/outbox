@@ -140,10 +140,9 @@ $outbox = new Outbox(storage: $storage, clock: $clock, idGenerator: new Uuid7IdG
 Запрос, породивший пять событий, записывает пять сообщений. `recordMany()`
 принимает черновики — всё, что принимает `record()`, минус то, что outbox
 заполняет сам, — читает часы один раз, чтобы батч был одним моментом в
-истории outbox, и пишет их одним запросом, если хранилище —
-`BatchSavingStorageInterface` (см. [Сохранение батча одной записью](#сохранение-батча-одной-записью)),
-иначе — по одному `save()` на сообщение. Транзакционное обязательство то же,
-что у `record()`:
+истории outbox, и пишет их через `saveBatch()` — одним запросом там, где
+бэкенд это умеет. Только новые сообщения: id, который уже есть в хранилище, —
+ошибка бэкенда. Транзакционное обязательство то же, что у `record()`:
 
 ```php
 use Rasuvaeff\Outbox\OutboxMessageDraft;
@@ -187,12 +186,25 @@ outbox без приоритетов работает ровно как рань
 
 ### Реализация хранилища
 
-`claim()` — примитив, на котором держится весь цикл поллинга: `Processor`
-вызывает именно его, а не `findPending()`. Он обязан атомарно переводить
-сообщения в `Processing` и возвращать их, чтобы два воркера, опрашивающие одну
-таблицу, никогда не получили одно и то же сообщение. `findPending()` — его
-read-only двойник: годится для дашбордов и диагностики, не годится как выборка
-воркера.
+Хранилище обслуживает двух вызывающих, и их записи нельзя смешивать:
+
+- `save()` и `saveBatch()` **записывают** сообщение. Они принадлежат
+  приложению, вызываются через `Outbox` и владеют строкой: `save()` вставляет
+  её или заменяет по id.
+- `release()`, `markFailed()`, `markPublished()` и `markPublishedBatch()`
+  записывают, что **воркер** сделал с захваченным сообщением. Они только
+  обновляют существующую строку.
+
+Воркер, умеющий вставлять, вернул бы строку, которую приложение удалило, пока
+шла доставка: при очистке или при стирании данных субъекта. Поэтому это
+отдельные методы, а не один upsert.
+
+`claimReady()` — примитив, на котором держится весь цикл опроса: `Processor`
+вызывает его, а не `findPending()`. Он обязан атомарно перевести сообщения в
+`Processing` и вернуть их, чтобы два воркера на одной таблице никогда не
+получили одно сообщение, и ставит на каждую выданную копию **токен захвата**.
+`findPending()` — его аналог только для чтения: годится для дашбордов и
+диагностики, но не для выборки воркером.
 
 ```php
 use Rasuvaeff\Outbox\StorageInterface;
@@ -202,37 +214,59 @@ final class DbStorage implements StorageInterface
 {
     public function save(OutboxMessage $message): void
     {
-        // INSERT INTO outbox ... ON CONFLICT(id) DO UPDATE ...
-        // Должно идти по соединению вызывающего, чтобы коммититься с бизнес-записью.
+        // INSERT INTO outbox ... ON CONFLICT(id) DO UPDATE ..., claimed_by = NULL
+        // Must run on the caller's connection so it commits with the business write.
     }
 
-    public function claim(array $types = [], int $limit = 1000): array
+    public function saveBatch(array $messages): void
     {
-        // Атомарно: SELECT id со status = 'pending' [AND type IN (:types)]
-        //   LIMIT :limit FOR UPDATE SKIP LOCKED
-        // затем UPDATE outbox SET status = 'processing', claimed_by = :worker
-        //   WHERE id IN (...) — и вернуть захваченные строки.
-        // Каждое захваченное сообщение обязано закончить markPublished(),
-        // markFailed() или save($msg->withStatus(Pending)) — ни одно не должно
-        // остаться в Processing.
+        // INSERT INTO outbox (...) VALUES (...), (...), (...)  -- new rows only
     }
 
-    public function findPending(array $types = [], int $limit = 1000): array
+    public function claimReady(
+        DateTimeImmutable $readyThreshold,
+        int $maxAttempts,
+        array $types = [],
+        int $limit = 1000,
+    ): array {
+        // Atomically: SELECT ids WHERE status = 'pending' [AND type IN (:types)]
+        //     AND (attempts >= :maxAttempts
+        //          OR last_attempt_at IS NULL
+        //          OR last_attempt_at <= :readyThreshold)
+        //   ORDER BY priority DESC, created_at LIMIT :limit
+        // then UPDATE outbox SET status = 'processing', claimed_by = :token
+        //   WHERE id IN (...) AND status = 'pending'
+        // and return the rows read back by :token, each ->withClaimToken($token).
+    }
+
+    public function release(OutboxMessage $message): bool
     {
-        // SELECT * FROM outbox WHERE status = 'pending'
-        //   [AND type IN (:types)] LIMIT :limit  -- пустой $types = все типы
-        // Read-only: атомарности нет, два воркера получат одни и те же строки.
-        // Для поддержки повторов возвращать и status = 'pending' с attempts > 0
+        // UPDATE outbox SET status = 'pending', attempts = ?, last_attempt_at = ?, claimed_by = NULL
+        //   WHERE id = ? AND status = 'processing' AND claimed_by = :token
+        // return whether a row was updated
     }
 
     public function markPublished(OutboxMessage $message): void
     {
-        // UPDATE outbox SET status = 'published' WHERE id = ?
+        // UPDATE outbox SET status = 'published', ... WHERE id = ?   -- no token, no status
     }
 
-    public function markFailed(OutboxMessage $message): void
+    public function markPublishedBatch(array $messages): void
     {
-        // UPDATE outbox SET status = 'failed' WHERE id = ?
+        // UPDATE outbox SET status = 'published', ... WHERE id IN (:ids)
+    }
+
+    public function markFailed(OutboxMessage $message): bool
+    {
+        // UPDATE outbox SET status = 'failed', ... WHERE id = ?
+        //   AND status = 'processing' AND claimed_by = :token      -- a claimed copy
+        //   AND status IN ('pending', 'processing')                -- a copy without a token
+    }
+
+    public function findPending(array $types = [], int $limit = 1000): array
+    {
+        // SELECT * FROM outbox WHERE status = 'pending' [AND type IN (:types)] LIMIT :limit
+        // Read-only: two workers would both get the same rows.
     }
 
     public function getById(string $id): ?OutboxMessage
@@ -242,166 +276,103 @@ final class DbStorage implements StorageInterface
 }
 ```
 
-### Передача политики повторов в хранилище
+Условие `attempts >= :maxAttempts` — не оптимизация, убирать его нельзя.
+Сообщение без попыток нельзя повторить, остаётся только пометить его `Failed`,
+а `Processor` может это сделать лишь с сообщением, которое ему выдало
+хранилище. Отфильтруйте его, и его уже ничто не завершит: оно останется
+`Pending` навсегда, невидимое для алерта на `Failed`.
 
-`claim()` возвращает любые `Pending`-сообщения, поэтому `Processor` получает и
-те, что ещё ждут окончания backoff, и каждое из них тут же пишет обратно как
-`Pending`. Это две записи на каждое отложенное сообщение за итерацию, и каждое
-занимает слот в `batchSize`, который мог бы достаться готовому к отправке
-сообщению: при большой очереди повторов свежие сообщения ждут за ней.
+`$readyThreshold` приходит из `RetryPolicy::readyThreshold($now)`: задержка —
+дело ядра, реализация не должна вычислять её сама.
+`ProcessingResult::$skipped` считает сообщения, которые батч захватил и нашёл
+неготовыми; хранилище, применяющее порог, таких не выдаёт, и счётчик равен `0`.
 
-Хранилище, способное выразить предикат на своём языке запросов, реализует
-`RetryAwareStorageInterface` — `Processor` начинает захватывать через него
-автоматически:
+Оставить подтверждённую строку как `Published` или удалить её — решает
+хранилище, а не вызывающий, и это решение общее для `markPublished()` и
+`markPublishedBatch()`. `Processor` публикует по одному сообщению и вызывает
+`markPublished()`: пакетное подтверждение расширило бы окно, в котором сбой
+приводит к повторной доставке уже отправленных сообщений. Потребитель, который
+доставляет батч целиком — одной вставкой в аналитическое хранилище, —
+подтверждает его через `markPublishedBatch()`.
 
-```php
-use Rasuvaeff\Outbox\RetryAwareStorageInterface;
+### Токены захвата и потерянные захваты
 
-final class DbStorage implements RetryAwareStorageInterface
-{
-    public function claimReady(
-        DateTimeImmutable $readyThreshold,
-        int $maxAttempts,
-        array $types = [],
-        int $limit = 1000,
-    ): array {
-        // Тот же атомарный захват, что и claim(), плюс одно условие:
-        //   AND (attempts >= :maxAttempts
-        //        OR last_attempt_at IS NULL
-        //        OR last_attempt_at <= :readyThreshold)
-    }
+Воркер может потерять захват, пока ещё доставляет: он оказался медленнее порога
+устаревших захватов, захват сняли и сообщение взял другой воркер; либо
+приложение удалило или перезаписало строку. Всё, что воркер запишет после
+этого, относится к сообщению, которое ему уже не принадлежит.
 
-    // ... остальной StorageInterface без изменений
-}
-```
+| Воркер вызывает | Результат |
+|---|---|
+| `release()` | Отказ, `false`: строка не в `Processing` под этим токеном. Ничего не пишется: опубликованное сообщение не возвращается в `Pending`, удалённое не появляется снова |
+| `markFailed()` | Отказ, `false`: сообщение, доставленное другим воркером, не должно стать `Failed` |
+| `markPublished()` | Проходит. Доставка состоялась, и подтверждение верно, кто бы ни держал строку; отказ лишь гарантировал бы вторую доставку. Удалённая строка остаётся удалённой |
 
-Условие `attempts >= :maxAttempts` — не оптимизация, и выбрасывать его нельзя.
-Сообщение, исчерпавшее попытки, повторить уже нельзя, и единственное, что с ним
-осталось сделать, — пометить `Failed`, а `Processor` может сделать это только с
-тем сообщением, которое хранилище ему отдало. Отфильтруйте его — и завершить
-его не сможет никто: оно навсегда останется `Pending`, невидимое для алерта на
-`Failed`.
+`Processor` пишет отказ в лог как предупреждение
+(`Outbox message claim was lost before its outcome was recorded`, с полями
+`messageId`, `attempts` и `write`) и идёт дальше: сообщение теперь чужое.
+Попытка, потраченная медленным воркером, не записывается.
 
-`$readyThreshold` приходит из `RetryPolicy::readyThreshold($now)` — задержка
-остаётся делом ядра, и реализация не должна её восстанавливать. Интерфейс
-отдельный от `StorageInterface` потому, что добавление параметра в сам `claim()`
-сломало бы любую стороннюю реализацию.
+Копия без токена — прочитанная через `getById()` или `findPending()` — не
+проверяется по токену: `release()` достаточно строки в `Processing`,
+`markFailed()` — строки в `Pending` или `Processing`.
 
-`rasuvaeff/yii3-outbox-db` его реализует. Хранилище без него по-прежнему
-корректно: `Processor` откатывается на `claim()` и фильтрует в PHP, ровно как
-раньше.
+Для приложения из этого следует:
 
-Два следствия, о которых стоит знать до того, как настроите на них алерты:
+- **Новые данные записывайте под новым id.** `save()` заменяет по id, поэтому
+  повторная запись `mail:7`, пока доставляется прежний payload, позволит
+  подтверждению той доставки закрыть и новое сообщение.
+- **Доставка остаётся «хотя бы один раз».** Перехваченное сообщение доставят оба
+  воркера; потребитель отсеивает повтор по id.
 
-- `ProcessingResult::$skipped` считает сообщения, которые батч захватил и
-  отбросил. С retry-aware хранилищем таких нет, поэтому там всегда `0` — работа,
-  которую он считал, и есть то, что убирает этот интерфейс.
-- Сообщение с исчерпанными попытками завершается на величину до `delaySeconds`
-  позже, чем раньше: теперь оно ждёт батча, в который попадёт.
+### Эксплуатация outbox
 
-### Подтверждение батча одной записью
-
-`markPublished()` принимает одно сообщение. Потребитель, доставляющий батч
-целиком — одним bulk insert в ClickHouse, одним multi-message вызовом брокера, —
-подтверждает его по одной записи на сообщение, а над SQL-хранилищем это тысяча
-statements на батч из тысячи сообщений, и все они ложатся в ту же OLTP-базу,
-куда приложение пишет бизнес-строки.
-
-Хранилище, умеющее подтвердить много сообщений одним statement'ом, реализует
-`BatchAcknowledgingStorageInterface`, а батчевый потребитель обнаруживает его
-через `instanceof`:
+`ManageableStorageInterface` расширяет `StorageInterface` тем, что нужно
+дашборду, служебной задаче и консольной команде, но не воркеру. Его реализуют
+`InMemoryStorage` и `rasuvaeff/yii3-outbox-db`.
 
 ```php
-use Rasuvaeff\Outbox\BatchAcknowledgingStorageInterface;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
 
-final class DbStorage implements BatchAcknowledgingStorageInterface
-{
-    public function markPublishedBatch(array $messages): void
-    {
-        // UPDATE outbox SET status = 'published', ... WHERE id IN (:ids)
-    }
-
-    // ... остальной StorageInterface без изменений
-}
-```
-
-Оставлять подтверждённую строку как `Published` или удалять её совсем — решение
-хранилища, а не потребителя, и оно обязано распространяться и на
-`markPublished()`: тогда все источники подтверждений сходятся в том, что лежит
-в таблице. `rasuvaeff/yii3-outbox-db` реализует интерфейс и даёт оба поведения
-за флагом; `rasuvaeff/yii3-outbox-clickhouse` подтверждает через него.
-`Processor` публикует по одному сообщению и продолжает пользоваться
-`markPublished()`: батчевое подтверждение расширило бы окно, в котором падение
-переотправляет сообщения, уже отданные паблишеру. Хранилище без интерфейса
-по-прежнему корректно — батчевый потребитель откатывается на
-`markPublished()` по одному.
-
-### Сохранение батча одной записью
-
-Зеркальное отражение на стороне записи. `recordMany()` вызывает `save()` на
-каждое сообщение; хранилище, способное выразить батч одним multi-row insert,
-реализует `BatchSavingStorageInterface`, и `recordMany()` им пользуется:
-
-```php
-use Rasuvaeff\Outbox\BatchSavingStorageInterface;
-
-final class DbStorage implements BatchSavingStorageInterface
-{
-    public function saveBatch(array $messages): void
-    {
-        // INSERT INTO outbox (...) VALUES (...), (...), (...)
-    }
-}
-```
-
-Транзакционный контракт — тот же, что у `save()`: через соединение
-приложения, внутри транзакции вызывающего. Пустой список — no-op.
-
-### Повторная постановка сбойных сообщений
-
-Сообщение попадает в `Failed`, когда исчерпаны попытки или паблишер объявил
-сбой терминальным. Когда причина устранена — получатель вернулся, баг в
-payload выкачен, — оператор хочет всё-таки опубликовать эти сообщения, а
-ничто в `StorageInterface` не умеет сдвинуть строку `Failed`. Хранилище,
-которое умеет, реализует `RequeueableStorageInterface`; `Outbox::requeueFailed()`
-им управляет:
-
-```php
-$moved = $outbox->requeueFailed(types: ['order.created'], limit: 500);
-// каждое Failed-сообщение этого типа снова Pending с обнулёнными попытками;
-// хранилище без этой возможности даёт LogicException
-```
-
-`requeue()` двигает только сообщение, которое хранилище *сейчас* держит как
-`Failed`, — то, до которого раньше добрался воркер или другой оператор,
-остаётся как есть и не считается. Интерфейс реализуют `InMemoryStorage` и
-`rasuvaeff/yii3-outbox-db`.
-
-### Наблюдение за очередью
-
-Только растущий `Processing` означает, что воркеры умирают посреди батча;
-только растущий `Failed` — что сломан паблишер. Хранилище, которое умеет
-дёшево считать, реализует `StatsAwareStorageInterface` и отвечает одним
-агрегирующим запросом:
-
-```php
-use Rasuvaeff\Outbox\StatsAwareStorageInterface;
-
-if ($storage instanceof StatsAwareStorageInterface) {
+if ($storage instanceof ManageableStorageInterface) {
     $stats = $storage->stats();
     $stats->pending;                          // int
     $stats->processing;                       // int
     $stats->failed;                           // int
     $stats->published;                        // int
-    $stats->total();                          // сумма
-    $stats->countOf(OutboxStatus::Failed);    // по case enum
+    $stats->total();                          // sum
+    $stats->countOf(OutboxStatus::Failed);    // by enum case
     $stats->oldestPendingCreatedAt;           // ?DateTimeImmutable
-    $stats->oldestPendingAgeSeconds($now);    // ?int — метрика для алерта
+    $stats->oldestPendingAgeSeconds($now);    // ?int — the gauge to alert on
+
+    $storage->releaseStaleClaims($now->modify('-15 minutes')); // int: claims put back
+    $storage->deleteByStatus(OutboxStatus::Published, $now->modify('-7 days'));
+    $storage->deleteByAggregate(['user-42']); // erase what the outbox holds about a subject
 }
+
+$moved = $outbox->requeueFailed(types: ['order.created'], limit: 500);
+// every Failed message of that type is Pending again with attempts reset;
+// a storage that is not manageable makes this throw LogicException
 ```
 
-Снимок — gauge, а не журнал: два вызова вокруг конкурентной записи могут
-разойтись, для health-check это нормально.
+- **Очередь.** `Processing`, который только растёт, значит, что воркеры
+  умирают посреди батча; растущий `Failed` — что сломан паблишер. Снимок — это
+  датчик, а не журнал: два вызова вокруг параллельной записи могут разойтись.
+- **Устаревшие захваты.** Воркер, убитый между захватом и записью исхода,
+  оставляет сообщения в `Processing`. `findStaleClaims()` перечисляет захваты
+  старше порога, `releaseStaleClaims()` возвращает их в `Pending`, не тратя
+  попытку. Запускайте по расписанию с порогом заметно выше самой долгой
+  доставки: слишком рано снятый захват означает вторую доставку.
+- **Повторная постановка.** Сообщение попадает в `Failed`, когда кончились
+  попытки или паблишер объявил ошибку окончательной. `requeue()` двигает только
+  то сообщение, которое хранилище *сейчас* держит как `Failed`; то, до которого
+  раньше добрался воркер или другой оператор, не трогается и не считается.
+- **Очистка.** `deleteByStatus()` удаляет всё в заданном статусе, при желании
+  только созданное раньше момента. `deleteByAggregate()` удаляет все сообщения
+  указанных агрегатов в любом статусе (пустой список ничего не удаляет);
+  вызывайте его в транзакции, стирающей самого субъекта. Сообщение, которое в
+  этот момент доставляется, ещё может дойти до потребителя, но вернуться в
+  хранилище не может.
 
 ### Реализация паблишера
 
@@ -457,8 +428,8 @@ $processor = new Processor(
 $result = $processor->process();
 // $result->published — successfully published
 // $result->failed   — сбои публикации и сообщения с исчерпанными попытками
-// $result->skipped  — захвачены, но не готовы к повтору; всегда 0 с
-//                     RetryAwareStorageInterface, который их не захватывает
+// $result->skipped  — захвачены, но не готовы к повтору; 0 с хранилищем,
+//                     которое применяет задержку в самом захвате, как и должно
 ```
 
 ### Общее хранилище для нескольких потребителей
@@ -491,7 +462,7 @@ $broker = new Processor(
 );
 ```
 
-Скоуп пробрасывается в `claim()` / `claimReady()`, так что ограниченный
+Скоуп пробрасывается в `claimReady()`, так что ограниченный
 процессор чужое сообщение даже не видит. Пустой скоуп (по умолчанию)
 по-прежнему забирает всё — правильно для типичного случая «одно хранилище,
 один потребитель».
@@ -508,8 +479,8 @@ $broker = new Processor(
 Каждое заклеймленное батчем сообщение покидает `Processing`. Сообщение, которое
 пришло в claim с уже исчерпанными попытками — восстановленное из бэкапа или
 оставшееся после `markFailed()`, не доехавшего до базы, — сразу помечается
-`Failed`, а не сохраняется обратно как `Pending`: иначе оно вечно ходило бы по
-кругу claim → skip → save, и алерт по `Failed` никогда бы не сработал.
+`Failed`, а не возвращается в `Pending`: иначе оно вечно ходило бы по
+кругу claim → skip → release, и алерт по `Failed` никогда бы не сработал.
 
 Паблишер, бросивший что-то кроме `PublishException`, — это баг, и `process()`
 пробрасывает исключение дальше, а не молча ретраит его как проблему доставки.
@@ -528,10 +499,14 @@ $broker = new Processor(
 предупреждение про паблишер: во время инцидента со storage дежурного не нужно
 отправлять дебажить паблишер.
 
-Так же и с любой другой записью итога — `save()` после ретраибельного сбоя,
+Так же и с любой другой записью итога — `release()` после ретраибельного сбоя,
 `markFailed()` после терминального или для исчерпанного сообщения: если она
 бросила, сообщение всё равно записывается с тем итогом, который должно было
 получить, а потраченная попытка учитывается.
+
+Запись, которая не упала, а получила *отказ*, — другой случай: воркер потерял
+захват, и сообщение остаётся тому, кто держит его сейчас, — см.
+[Токены захвата и потерянные захваты](#токены-захвата-и-потерянные-захваты).
 
 Освобождение батча по своей природе best-effort: оно обращается к тому же
 storage, который, вполне возможно, и уронил батч. Каждая его запись — итог
@@ -558,13 +533,18 @@ $policy->readyThreshold($now);            // DateTimeImmutable — тот же �
 ```php
 use Rasuvaeff\Outbox\InMemoryStorage;
 
-$storage = new InMemoryStorage();
+$storage = new InMemoryStorage($clock); // часы ставят время захвата; необязательны
 $storage->save($message);
 
 $pending = $storage->findPending();
 $storage->count();
 $storage->clear();
 ```
+
+Оно следует тому же контракту, что и хранилище в базе: записи воркера только
+обновляют строки, токены захвата (`claim-1`, `claim-2`, … — прогоны
+воспроизводимы), устаревшие захваты, очистка. Реализует
+`ManageableStorageInterface`.
 
 ## Справочник по API
 
@@ -574,8 +554,8 @@ $storage->clear();
 |---|---|
 | `__construct(storage, clock, idGenerator?)` | Основная точка входа |
 | `record(type, payload, aggregateId?, id?, priority = 0)` | Создаёт и сохраняет сообщение, возвращает `OutboxMessage`. `priority`: больше — раньше в claim, см. [Приоритет сообщений](#приоритет-сообщений). Вызывать внутри бизнес-транзакции |
-| `recordMany(list<OutboxMessageDraft>)` | То же для нескольких сообщений: одно чтение часов, один `saveBatch()`, если хранилище — `BatchSavingStorageInterface`, иначе по одному `save()`. Возвращает `list<OutboxMessage>` в заданном порядке; `[]` ничего не трогает |
-| `requeueFailed(types = [], limit = 1000)` | Возвращает `Failed`-сообщения в `Pending` с обнулёнными попытками через `RequeueableStorageInterface`; возвращает число сдвинутых. `LogicException`, если хранилище не умеет |
+| `recordMany(list<OutboxMessageDraft>)` | То же для нескольких сообщений: одно чтение часов, один `saveBatch()`. Только новые сообщения. Возвращает `list<OutboxMessage>` в заданном порядке; `[]` ничего не трогает |
+| `requeueFailed(types = [], limit = 1000)` | Возвращает `Failed`-сообщения в `Pending` с обнулёнными попытками через `ManageableStorageInterface`; возвращает число сдвинутых. `LogicException`, если хранилище его не реализует |
 
 ### OutboxMessageDraft
 
@@ -587,63 +567,34 @@ $storage->clear();
 
 | Метод | Описание |
 |---|---|
-| `save(message)` | Сохранение. Должно коммититься с бизнес-записью — см. [Транзакционная гарантия](#транзакционная-гарантия) |
-| `claim(types = [], limit = 1000)` | **Атомарно** переводит до `limit` сообщений из `Pending` в `Processing` и возвращает их: сначала старший `priority`, затем самые старые. То, что использует `Processor`; безопасно для конкурентных воркеров |
-| `findPending(types = [], limit = 1000)` | Read-only список `Pending`-сообщений. Атомарности нет — для дашбордов, не для воркеров |
-| `markPublished(message)` | Терминальный успех |
-| `markFailed(message)` | Терминальная неудача |
+| `save(message)` | Записывает: вставляет или заменяет строку с тем же id и сбрасывает её захват. Обязан коммититься вместе с бизнес-записью — см. [Транзакционная гарантия](#транзакционная-гарантия). Не для воркеров |
+| `saveBatch(messages)` | Записывает несколько новых сообщений за минимум записей по контракту `save()`. Повтор id — ошибка бэкенда. Пустой список — no-op |
+| `claimReady(readyThreshold, maxAttempts, types = [], limit = 1000)` | **Атомарно** переводит до `limit` сообщений из `Pending` в `Processing` и возвращает их с токеном захвата: сначала больший `priority`, затем более старые. Берёт сообщение, если попыток не было, последняя была не позже `readyThreshold` или уже потрачено `maxAttempts` попыток. Его использует `Processor`; безопасен для параллельных воркеров |
+| `release(message)` | Захваченное → `Pending` с попытками из переданной копии. Только обновление, с проверкой токена; `false`, если захват потерян |
+| `markPublished(message)` | Окончательный успех. Только обновление, без проверки токена |
+| `markPublishedBatch(messages)` | `markPublished()` для каждого сообщения за минимум записей. Пустой список — no-op |
+| `markFailed(message)` | Окончательная неудача. Только обновление, с проверкой токена; `false`, если захват потерян или сообщение уже `Published`/`Failed` |
+| `findPending(types = [], limit = 1000)` | Список `Pending` только для чтения. Без атомарности: для дашбордов, не для воркеров |
 | `getById(id)` | `?OutboxMessage` |
 
-`types` фильтрует по типу сообщения (пустой = все) — так несколько потребителей
-делят один outbox. Поскольку `claim()` отдаёт сообщение ровно одному
-вызывающему, наборы типов независимых потребителей не должны пересекаться,
-иначе сообщение дойдёт только до того воркера, который захватил его первым.
+`types` фильтрует по типу сообщения (пусто = все), так несколько потребителей
+делят один outbox. `claimReady()` отдаёт сообщение ровно одному вызывающему,
+поэтому наборы типов независимых потребителей не должны пересекаться — иначе
+каждое сообщение получит только тот воркер, который захватил его первым.
 
-### RetryAwareStorageInterface
+### ManageableStorageInterface
 
-Расширяет `StorageInterface`. Опционален: реализуется, когда бэкенд умеет
-применять политику повторов прямо внутри захвата — см.
-[Передача политики повторов в хранилище](#передача-политики-повторов-в-хранилище).
-
-| Метод | Описание |
-|---|---|
-| `claimReady(readyThreshold, maxAttempts, types = [], limit = 1000)` | Как `claim()`, но пропускает сообщения, ещё ждущие следующей попытки. Берёт сообщение, если оно ни разу не отправлялось, последняя попытка была в `readyThreshold` или раньше, либо попытки уже исчерпаны (`maxAttempts`) |
-
-### BatchAcknowledgingStorageInterface
-
-Расширяет `StorageInterface`. Опционален: реализуется, когда бэкенд умеет
-пометить много сообщений `Published` одним statement'ом — см.
-[Подтверждение батча одной записью](#подтверждение-батча-одной-записью).
-
-| Метод | Описание |
-|---|---|
-| `markPublishedBatch(messages)` | Помечает каждое сообщение списка `Published`, как сделал бы `markPublished()` для каждого, за минимально возможное число записей. Пустой список — no-op |
-
-### BatchSavingStorageInterface
-
-Расширяет `StorageInterface`. Опционально: реализовать, когда бэкенд умеет
-вставлять много строк одним запросом — см. [Сохранение батча одной записью](#сохранение-батча-одной-записью).
-
-| Метод | Описание |
-|---|---|
-| `saveBatch(messages)` | Сохраняет каждое сообщение по контракту `save()`. Пустой список — no-op |
-
-### RequeueableStorageInterface
-
-Расширяет `StorageInterface`. Опционально — см. [Повторная постановка сбойных сообщений](#повторная-постановка-сбойных-сообщений).
-
-| Метод | Описание |
-|---|---|
-| `findFailed(types = [], limit = 1000)` | `Failed`-сообщения, старые первыми там, где бэкенд держит порядок |
-| `requeue(message)` | `Failed` → `Pending` с обнулёнными попытками (`OutboxMessage::withAttemptsReset()`). Возвращает `false`, ничего не трогая, если хранилище уже не держит сообщение как `Failed` |
-
-### StatsAwareStorageInterface
-
-Расширяет `StorageInterface`. Опционально — см. [Наблюдение за очередью](#наблюдение-за-очередью).
+Расширяет `StorageInterface` — см. [Эксплуатация outbox](#эксплуатация-outbox).
 
 | Метод | Описание |
 |---|---|
 | `stats()` | Снимок `OutboxStats` |
+| `findFailed(types = [], limit = 1000)` | Сообщения `Failed` в порядке захвата |
+| `requeue(message)` | `Failed` → `Pending` со сбросом попыток (`OutboxMessage::withAttemptsReset()`). Возвращает `false` и ничего не трогает, если хранилище уже не держит сообщение как `Failed` |
+| `findStaleClaims(claimedBefore, limit = 1000)` | Сообщения `Processing`, захваченные раньше порога или без записанного времени захвата |
+| `releaseStaleClaims(claimedBefore, limit = 1000)` | Возвращает их в `Pending`, не тратя попытку; возвращает количество |
+| `deleteByStatus(status, olderThan?)` | Удаляет сообщения в статусе, при желании только созданные раньше `olderThan`; возвращает количество |
+| `deleteByAggregate(aggregateIds, types = [])` | Удаляет все сообщения агрегатов в любом статусе; пустой список ничего не удаляет; возвращает количество |
 
 ### OutboxStats
 
@@ -671,7 +622,9 @@ $storage->clear();
 | `getPriority()` | `int`, по умолчанию 0; больше — раньше в claim. Сохраняется всеми `with*()` |
 | `withStatus(status)` | Возвращает новый экземпляр со статусом |
 | `withAttempt(at)` | Возвращает новый экземпляр с инкрементированными attempts и timestamp |
-| `withAttemptsReset()` | Возвращает новый экземпляр как никогда не пытавшийся: `Pending`, ноль попыток, без последней попытки. То, что сохраняет requeue |
+| `withAttemptsReset()` | Возвращает новый экземпляр как никогда не пытавшийся: `Pending`, ноль попыток, без последней попытки и без токена захвата. То, что сохраняет requeue |
+| `getClaimToken()` | `?string`: токен захвата, под которым выдана эта копия; `null` для незахваченной. Сохраняется в `withStatus()` и `withAttempt()`; не сериализуется |
+| `withClaimToken(token)` | Для реализаций хранилища: ставит токен на копию, выданную `claimReady()` |
 
 ### MessageIdGeneratorInterface
 
@@ -696,7 +649,7 @@ $storage->clear();
 | `__construct(maxAttempts, delaySeconds)` | По умолчанию: 3 попытки, задержка 60 с |
 | `shouldRetry(message)` | Проверяет количество попыток |
 | `isReadyForRetry(message, now)` | Проверяет попытки + истечение задержки |
-| `readyThreshold(now)` | `now - delaySeconds`: та же проверка в виде границы, по которой может фильтровать хранилище. Питает `RetryAwareStorageInterface::claimReady()` |
+| `readyThreshold(now)` | `now - delaySeconds`: та же проверка в виде границы, по которой может фильтровать хранилище. Питает `StorageInterface::claimReady()` |
 
 ### Processor
 
@@ -719,7 +672,7 @@ $storage->clear();
 |---|---|
 | `$published` | Количество успешно опубликованных сообщений |
 | `$failed` | Количество сбоев публикации в этом запуске плюс сообщения, заклеймленные с исчерпанными попытками |
-| `$skipped` | Количество захваченных сообщений, не готовых к повтору. `0` с `RetryAwareStorageInterface`, который их не захватывает |
+| `$skipped` | Количество захваченных сообщений, не готовых к повтору. `0` с хранилищем, которое применяет задержку в самом захвате |
 | `total()` | Сумма всех счётчиков |
 
 ### Serializer

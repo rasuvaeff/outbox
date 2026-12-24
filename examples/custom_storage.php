@@ -8,14 +8,34 @@ use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\Outbox\StorageInterface;
 
+/**
+ * The smallest storage that honours the contract. The two rules that matter:
+ *
+ * - save()/saveBatch() record a message and own the row;
+ * - release(), markFailed() and markPublished() only ever update a row that
+ *   exists, and the first two check the claim token.
+ */
 $storage = new class implements StorageInterface {
     /** @var array<string, OutboxMessage> */
     private array $messages = [];
 
+    /** @var array<string, string> message id => token of the claim it is held under */
+    private array $claims = [];
+
+    private int $claimBatches = 0;
+
     public function save(OutboxMessage $message): void
     {
-        $this->messages[$message->getId()] = $message;
+        $this->messages[$message->getId()] = $message->withClaimToken(null);
+        unset($this->claims[$message->getId()]);
         echo "[Storage] Saved: {$message->getId()}\n";
+    }
+
+    public function saveBatch(array $messages): void
+    {
+        foreach ($messages as $message) {
+            $this->save($message);
+        }
     }
 
     public function findPending(array $types = [], int $limit = 1000): array
@@ -26,35 +46,110 @@ $storage = new class implements StorageInterface {
     /**
      * Concurrent workers must claim instead of reading: the transition to
      * Processing is what stops two workers from publishing the same message.
+     * A message still waiting out its backoff is left alone; one that has no
+     * attempts left is handed out so that the caller can fail it.
      */
-    public function claim(array $types = [], int $limit = 1000): array
+    public function claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000): array
     {
+        $token = 'claim-' . ++$this->claimBatches;
         $claimed = [];
 
-        foreach (array_slice($this->pending($types), 0, $limit) as $message) {
+        foreach ($this->pending($types) as $message) {
+            if (count($claimed) >= $limit) {
+                break;
+            }
+
+            $lastAttemptAt = $message->getLastAttemptAt();
+
+            if ($message->getAttempts() < $maxAttempts && $lastAttemptAt !== null && $lastAttemptAt > $readyThreshold) {
+                continue;
+            }
+
             $processing = $message->withStatus(OutboxStatus::Processing);
             $this->messages[$message->getId()] = $processing;
-            $claimed[] = $processing;
+            $this->claims[$message->getId()] = $token;
+            $claimed[] = $processing->withClaimToken($token);
         }
 
         return $claimed;
     }
 
-    public function markPublished(OutboxMessage $message): void
+    public function release(OutboxMessage $message): bool
     {
-        $this->messages[$message->getId()] = $message->withStatus(OutboxStatus::Published);
-        echo "[Storage] Marked published: {$message->getId()}\n";
+        if (!$this->isProcessing($message) || !$this->holdsClaim($message)) {
+            echo "[Storage] Refused release: {$message->getId()}\n";
+
+            return false;
+        }
+
+        $this->settle($message, OutboxStatus::Pending);
+        echo "[Storage] Released: {$message->getId()}\n";
+
+        return true;
     }
 
-    public function markFailed(OutboxMessage $message): void
+    public function markPublished(OutboxMessage $message): void
     {
-        $this->messages[$message->getId()] = $message->withStatus(OutboxStatus::Failed);
+        // update-only, not fenced: a delivered message is delivered
+        if (isset($this->messages[$message->getId()])) {
+            $this->settle($message, OutboxStatus::Published);
+            echo "[Storage] Marked published: {$message->getId()}\n";
+        }
+    }
+
+    public function markPublishedBatch(array $messages): void
+    {
+        foreach ($messages as $message) {
+            $this->markPublished($message);
+        }
+    }
+
+    public function markFailed(OutboxMessage $message): bool
+    {
+        $status = ($this->messages[$message->getId()] ?? null)?->getStatus();
+        $allowed = $message->getClaimToken() === null
+            ? $status === OutboxStatus::Pending || $status === OutboxStatus::Processing
+            : $status === OutboxStatus::Processing && $this->holdsClaim($message);
+
+        if (!$allowed) {
+            echo "[Storage] Refused markFailed: {$message->getId()}\n";
+
+            return false;
+        }
+
+        $this->settle($message, OutboxStatus::Failed);
         echo "[Storage] Marked failed: {$message->getId()}\n";
+
+        return true;
     }
 
     public function getById(string $id): ?OutboxMessage
     {
         return $this->messages[$id] ?? null;
+    }
+
+    public function forget(string $id): void
+    {
+        unset($this->messages[$id], $this->claims[$id]);
+        echo "[Storage] Deleted: {$id}\n";
+    }
+
+    private function settle(OutboxMessage $message, OutboxStatus $status): void
+    {
+        $this->messages[$message->getId()] = $message->withStatus($status)->withClaimToken(null);
+        unset($this->claims[$message->getId()]);
+    }
+
+    private function isProcessing(OutboxMessage $message): bool
+    {
+        return ($this->messages[$message->getId()] ?? null)?->getStatus() === OutboxStatus::Processing;
+    }
+
+    private function holdsClaim(OutboxMessage $message): bool
+    {
+        $token = $message->getClaimToken();
+
+        return $token === null || ($this->claims[$message->getId()] ?? null) === $token;
     }
 
     /**
@@ -74,18 +169,32 @@ $storage = new class implements StorageInterface {
     }
 };
 
-$message = OutboxMessage::create(type: 'user.registered', payload: '{"userId": 1}');
-$storage->save($message);
+$claimAll = static fn(): array => $storage->claimReady(
+    readyThreshold: new DateTimeImmutable('2026-06-01 12:00:00'),
+    maxAttempts: 3,
+    types: ['user.registered'],
+);
 
+$storage->save(OutboxMessage::create(type: 'user.registered', payload: '{"userId": 1}', id: 'delivered'));
 // a message that mirrors a domain event carries that event's id, so a
 // republish cannot produce a second id downstream
-$mirrored = OutboxMessage::create(
-    type: 'user.registered',
-    payload: '{"userId": 2}',
-    id: 'user-registered-2',
-);
-$storage->save($mirrored);
+$storage->save(OutboxMessage::create(type: 'user.registered', payload: '{"userId": 2}', id: 'user-registered-2'));
+$storage->save(OutboxMessage::create(type: 'user.registered', payload: '{"userId": 3}', id: 'erased'));
 
-echo '[Storage] Claimed: ' . count($storage->claim(types: ['user.registered'])) . "\n";
-$storage->markPublished($message);
-$storage->markPublished($mirrored);
+[$delivered, $retried, $erased] = $claimAll();
+echo '[Worker] Claimed 3 under ' . $delivered->getClaimToken() . "\n";
+
+$storage->markPublished($delivered);
+
+// A delivery that failed: the message goes back with the attempt it spent.
+$storage->release($retried->withAttempt(new DateTimeImmutable('2026-06-01 12:00:00')));
+
+// The application erased the third message while the worker was still
+// delivering it. Whatever the worker reports afterwards, the row stays gone.
+$storage->forget('erased');
+$storage->release($erased);
+$storage->markPublished($erased);
+
+echo '[Storage] erased is ' . ($storage->getById('erased') === null ? 'gone' : 'back') . "\n";
+echo '[Storage] user-registered-2 is ' . ($storage->getById('user-registered-2')?->getStatus()->value ?? 'gone')
+    . ' after ' . ($storage->getById('user-registered-2')?->getAttempts() ?? 0) . " attempt\n";

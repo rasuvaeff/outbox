@@ -7,14 +7,13 @@ namespace Rasuvaeff\Outbox\Tests;
 use DateTimeImmutable;
 use LogicException;
 use Psr\Clock\ClockInterface;
-use Rasuvaeff\Outbox\BatchSavingStorageInterface;
 use Rasuvaeff\Outbox\InMemoryStorage;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
 use Rasuvaeff\Outbox\MessageIdGeneratorInterface;
 use Rasuvaeff\Outbox\Outbox;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxMessageDraft;
 use Rasuvaeff\Outbox\OutboxStatus;
-use Rasuvaeff\Outbox\RequeueableStorageInterface;
 use Rasuvaeff\Outbox\StorageInterface;
 use Rasuvaeff\PropertyTesting\ArbitraryInterface;
 use Rasuvaeff\PropertyTesting\Classify;
@@ -189,7 +188,7 @@ final class OutboxTest
 
     public function recordManyOfNothingTouchesNeitherStorageNorClock(): void
     {
-        $storage = Understudy::for(BatchSavingStorageInterface::class);
+        $storage = Understudy::for(StorageInterface::class);
         $clock = Understudy::for(ClockInterface::class);
         $outbox = new Outbox(storage: $storage, clock: $clock);
 
@@ -199,9 +198,9 @@ final class OutboxTest
         verify(fn() => $clock->now(), never: true);
     }
 
-    public function recordManySavesTheBatchInOneWriteWhenTheStorageCan(): void
+    public function recordManySavesTheBatchInOneWrite(): void
     {
-        $storage = Understudy::delegate(BatchSavingStorageInterface::class, $this->storage);
+        $storage = Understudy::delegate(StorageInterface::class, $this->storage);
         $outbox = new Outbox(storage: $storage, clock: $this->clock, idGenerator: $this->sequentialIdGenerator(['id-1', 'id-2']));
 
         $messages = $outbox->recordMany([
@@ -218,22 +217,6 @@ final class OutboxTest
         Assert::same($messages[1]->getPayload(), '{"orderId": 1}');
         Assert::same($this->storage->getById('id-1'), $messages[0]);
         Assert::same($this->storage->getById('paid-1'), $messages[1]);
-    }
-
-    public function recordManyFallsBackToOneSavePerMessageOnAPlainStorage(): void
-    {
-        $storage = Understudy::delegate(StorageInterface::class, $this->storage);
-        $outbox = new Outbox(storage: $storage, clock: $this->clock, idGenerator: $this->sequentialIdGenerator(['id-1', 'id-2']));
-
-        $messages = $outbox->recordMany([
-            new OutboxMessageDraft(type: 'a', payload: '{}'),
-            new OutboxMessageDraft(type: 'b', payload: '{}'),
-        ]);
-
-        verify(fn() => $storage->save($messages[0]), times: 1);
-        verify(fn() => $storage->save($messages[1]), times: 1);
-        Assert::same($this->storage->getById('id-1')?->getType(), 'a');
-        Assert::same($this->storage->getById('id-2')?->getType(), 'b');
     }
 
     public function recordManyReadsTheClockOnceForTheWholeBatch(): void
@@ -360,7 +343,7 @@ final class OutboxTest
 
     public function requeueFailedPassesTypesAndLimitToTheStorage(): void
     {
-        $storage = Understudy::delegate(RequeueableStorageInterface::class, $this->storage);
+        $storage = Understudy::delegate(ManageableStorageInterface::class, $this->storage);
         $outbox = new Outbox(storage: $storage, clock: $this->clock);
         foreach (['a', 'b', 'c'] as $type) {
             $this->storage->save(OutboxMessageBuilder::create()->withId('f-' . $type)->withType($type)->withStatus(OutboxStatus::Failed)->build());
@@ -376,7 +359,7 @@ final class OutboxTest
 
     public function requeueFailedDoesNotCountAMessageTheStorageRefused(): void
     {
-        $storage = Understudy::for(RequeueableStorageInterface::class);
+        $storage = Understudy::for(ManageableStorageInterface::class);
         $gone = OutboxMessageBuilder::create()->withId('f-1')->withStatus(OutboxStatus::Failed)->build();
         $still = OutboxMessageBuilder::create()->withId('f-2')->withStatus(OutboxStatus::Failed)->build();
         when(fn() => $storage->findFailed(Arg::any(), Arg::any()))->returns([$gone, $still]);

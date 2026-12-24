@@ -24,7 +24,9 @@ use Rasuvaeff\PropertyTesting\StateMachine\Rule;
  * Deterministic simulation of two workers sharing one outbox, with injected
  * one-shot storage and publisher failures and virtual time. Every fault kind
  * is its own rule. `process()` runs whole: the workers interleave at batch
- * boundaries, which is where an in-memory storage is atomic.
+ * boundaries, which is where an in-memory storage is atomic — except for the
+ * rules that reach into a delivery in flight: there the claim is released and
+ * taken over, or the row is erased, while the publisher is still working.
  */
 final class OutboxClusterMachine
 {
@@ -45,6 +47,15 @@ final class OutboxClusterMachine
     /** @var list<Processor> */
     private array $workers;
 
+    /** Picks up what a stale-claim release frees while another worker is mid-delivery. */
+    private readonly Processor $takeover;
+
+    /** @var array<string, true> ids seen Published: no worker may move them back */
+    private array $published = [];
+
+    /** @var array<string, true> ids the application erased */
+    public array $forgotten = [];
+
     /** @var list<string> */
     public array $recorded = [];
 
@@ -56,20 +67,21 @@ final class OutboxClusterMachine
         $this->clock = new SimClock();
         $this->faults = new Faults();
         $this->trace = new Trace();
-        $this->storage = new FaultyStorage(new InMemoryStorage(), $this->faults);
+        $this->storage = new FaultyStorage(new InMemoryStorage($this->clock), $this->faults);
         $this->publisher = new RecordingPublisher();
         $policy = new RetryPolicy(maxAttempts: self::MAX_ATTEMPTS, delaySeconds: self::DELAY_SECONDS);
         $this->workers = [
             new Processor($this->storage, $this->publisher, $policy, $this->clock, batchSize: 3),
             new Processor($this->storage, $this->publisher, $policy, $this->clock, batchSize: 3),
         ];
+        $this->takeover = new Processor($this->storage->inner, $this->publisher, $policy, $this->clock, batchSize: 3);
     }
 
     #[Rule]
     public function record(): void
     {
         $id = 'm' . \count($this->recorded);
-        $this->storage->inner->save(OutboxMessage::create(type: 'evt', payload: $id, createdAt: $this->clock->now(), id: $id));
+        $this->storage->inner->save(OutboxMessage::create(type: 'evt', payload: $id, aggregateId: $id, createdAt: $this->clock->now(), id: $id));
         $this->recorded[] = $id;
     }
 
@@ -109,17 +121,67 @@ final class OutboxClusterMachine
     }
 
     /**
-     * The operator's `outbox:release-stale` from yii3-outbox-db: between steps
-     * no worker holds a claim, so every `Processing` row is stale.
+     * The operator's stale-claim release: between steps no worker holds a
+     * claim, so every `Processing` row is stale.
      */
     #[Rule]
     public function releaseStale(): void
     {
-        foreach ($this->processing() as $message) {
-            $this->storage->inner->save($message->withStatus(OutboxStatus::Pending));
-        }
-
+        $this->storage->inner->releaseStaleClaims($this->clock->now()->modify('+1 second'));
         $this->orphaned = [];
+    }
+
+    /**
+     * The worker is slower than the stale threshold: while it is still
+     * delivering, the operator releases its whole batch and another worker
+     * takes it over. Everything the slow worker writes afterwards is written
+     * under a claim it no longer holds.
+     */
+    #[Rule]
+    public function claimExpiresDuringPublish(): void
+    {
+        $this->publisher->interrupt(function (): void {
+            $this->storage->inner->releaseStaleClaims($this->clock->now()->modify('+1 second'));
+
+            try {
+                $this->takeover->process();
+            } catch (\Throwable $e) {
+                $this->trace->add('takeover threw: ' . $e->getMessage());
+            }
+        });
+    }
+
+    /**
+     * The application erases the subject of a message while a worker is
+     * delivering it.
+     */
+    #[Rule]
+    public function forgottenDuringPublish(): void
+    {
+        $this->publisher->interrupt(function (OutboxMessage $message): void {
+            $this->forget($message->getId());
+        });
+    }
+
+    #[Rule]
+    public function forgetOne(int $index): void
+    {
+        if ($this->recorded !== []) {
+            $this->forget($this->recorded[$index % \count($this->recorded)]);
+        }
+    }
+
+    /** @return array<string, ArbitraryInterface> */
+    public static function forgetOneGenerators(): array
+    {
+        return ['index' => Gen::intBetween(0, 40)];
+    }
+
+    private function forget(string $id): void
+    {
+        $this->storage->inner->deleteByAggregate([$id]);
+        $this->forgotten[$id] = true;
+        unset($this->published[$id], $this->orphaned[$id]);
     }
 
     #[Rule]
@@ -153,15 +215,15 @@ final class OutboxClusterMachine
     }
 
     #[Rule]
-    public function saveFails(): void
+    public function releaseFails(): void
     {
-        $this->faults->arm('save');
+        $this->faults->arm('release');
     }
 
     #[Rule]
-    public function saveReplyLost(): void
+    public function releaseReplyLost(): void
     {
-        $this->faults->arm('save', FaultMode::FailAfterWrite);
+        $this->faults->arm('release', FaultMode::FailAfterWrite);
     }
 
     #[Rule]
@@ -215,6 +277,42 @@ final class OutboxClusterMachine
         foreach ($this->storage->inner as $message) {
             if ($message->getStatus() === OutboxStatus::Published && $this->publisher->delivered->count($message->getId()) === 0) {
                 throw new SimulationViolation($message->getId() . ' is Published but never reached the consumer', $this->trace);
+            }
+        }
+    }
+
+    /**
+     * A worker that lost its claim must not undo what the new holder recorded:
+     * once Published, a message stays Published.
+     */
+    #[Invariant]
+    public function publishedIsFinal(): void
+    {
+        foreach ($this->published as $id => $_) {
+            $status = $this->storage->inner->getById($id)?->getStatus();
+
+            if ($status !== OutboxStatus::Published) {
+                throw new SimulationViolation(\sprintf('%s was Published and is now %s', $id, $status->value ?? 'gone'), $this->trace);
+            }
+        }
+
+        foreach ($this->storage->inner as $message) {
+            if ($message->getStatus() === OutboxStatus::Published) {
+                $this->published[$message->getId()] = true;
+            }
+        }
+    }
+
+    /**
+     * What the application erased stays erased, whatever a worker that was
+     * holding it does next.
+     */
+    #[Invariant]
+    public function forgottenStaysGone(): void
+    {
+        foreach ($this->forgotten as $id => $_) {
+            if ($this->storage->inner->getById($id) !== null) {
+                throw new SimulationViolation($id . ' was erased and is back in the storage', $this->trace);
             }
         }
     }

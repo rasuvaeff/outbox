@@ -46,7 +46,7 @@ final class OutboxHarness
 
     public function claim(): void
     {
-        $this->storage->claim();
+        $this->storage->claimReady(readyThreshold: new DateTimeImmutable('@4102444800'), maxAttempts: 1000);
     }
 
     public function publish(int $index): void

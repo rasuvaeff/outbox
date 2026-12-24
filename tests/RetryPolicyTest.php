@@ -236,7 +236,7 @@ final class RetryPolicyTest
      * early or never claimed at all — and only this test would notice, because
      * `Processor` runs one path and the backend the other.
      *
-     * @see RetryAwareStorageInterface::claimReady()
+     * @see StorageInterface::claimReady()
      */
     #[Property(runs: 500)]
     public function thresholdFilterAgreesWithThePerMessageCheck(

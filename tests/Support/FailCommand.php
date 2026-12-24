@@ -29,7 +29,11 @@ final readonly class FailCommand implements Command
             return $model;
         }
 
-        $model[$this->index] = 'failed';
+        // a copy read back from the storage carries no claim token, so the
+        // storage fails only what is still on its way: Pending or Processing
+        if ($model[$this->index] === 'pending' || $model[$this->index] === 'processing') {
+            $model[$this->index] = 'failed';
+        }
 
         return $model;
     }

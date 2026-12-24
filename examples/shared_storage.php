@@ -27,7 +27,7 @@ $clock = new class implements ClockInterface {
 $storage = new InMemoryStorage();
 $outbox = new Outbox(storage: $storage, clock: $clock);
 
-// One clock read, one saveBatch() — InMemoryStorage is a BatchSavingStorageInterface.
+// One clock read, one saveBatch().
 $outbox->recordMany([
     new OutboxMessageDraft(type: 'order.created', payload: '{"orderId": 1}', aggregateId: 'order-1'),
     new OutboxMessageDraft(type: 'order.paid', payload: '{"orderId": 1}', aggregateId: 'order-1'),

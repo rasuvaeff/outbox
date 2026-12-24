@@ -42,7 +42,6 @@ final class ProcessorOneShotFaultTest
     public function theCurrentMessageGetsItsOutcomeDespiteOneFailedWrite(
         int $attemptsBefore,
         bool $ready,
-        bool $plainStorage,
         ?string $publisherFailure,
         string $storageFault,
         string $thrown,
@@ -63,7 +62,7 @@ final class ProcessorOneShotFaultTest
                 ->build(),
         );
         $processor = new Processor(
-            storage: $plainStorage ? Understudy::delegate(StorageInterface::class, $faulty) : $faulty,
+            storage: $faulty,
             publisher: $publisher,
             retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 60),
             clock: $clock,
@@ -93,13 +92,12 @@ final class ProcessorOneShotFaultTest
 
     public static function scenarios(): iterable
     {
-        yield 'retryable publish failure, save fails' => [0, true, false, 'retryable', 'save', InjectedFault::class, OutboxStatus::Pending, 1];
-        yield 'terminal publish failure, markFailed fails' => [0, true, false, 'terminal', 'markFailed', InjectedFault::class, OutboxStatus::Failed, 1];
-        yield 'last retryable attempt, markFailed fails' => [2, true, false, 'retryable', 'markFailed', InjectedFault::class, OutboxStatus::Failed, 3];
-        yield 'claimed exhausted, markFailed fails' => [3, true, false, null, 'markFailed', InjectedFault::class, OutboxStatus::Failed, 3];
-        yield 'plain storage, not ready, save fails' => [1, false, true, null, 'save', InjectedFault::class, OutboxStatus::Pending, 1];
-        yield 'published, markPublished fails' => [0, true, false, null, 'markPublished', InjectedFault::class, OutboxStatus::Pending, 1];
-        yield 'publisher bug, the only save fails' => [0, true, false, 'bug', 'save', \LogicException::class, OutboxStatus::Pending, 1];
+        yield 'retryable publish failure, release fails' => [0, true, 'retryable', 'release', InjectedFault::class, OutboxStatus::Pending, 1];
+        yield 'terminal publish failure, markFailed fails' => [0, true, 'terminal', 'markFailed', InjectedFault::class, OutboxStatus::Failed, 1];
+        yield 'last retryable attempt, markFailed fails' => [2, true, 'retryable', 'markFailed', InjectedFault::class, OutboxStatus::Failed, 3];
+        yield 'claimed exhausted, markFailed fails' => [3, true, null, 'markFailed', InjectedFault::class, OutboxStatus::Failed, 3];
+        yield 'published, markPublished fails' => [0, true, null, 'markPublished', InjectedFault::class, OutboxStatus::Pending, 1];
+        yield 'publisher bug, the only release fails' => [0, true, 'bug', 'release', \LogicException::class, OutboxStatus::Pending, 1];
     }
 
     public function aWriteThatSucceedsOnAnAbortingBatchIsNotRepeated(): void
@@ -129,8 +127,8 @@ final class ProcessorOneShotFaultTest
 
         // markFailed: the one that failed, then the second try that worked.
         verify(fn() => $storage->markFailed(Arg::any()), times: 2);
-        // save: m1 put back once.
-        verify(fn() => $storage->save(Arg::any()), times: 1);
+        // release: m1 put back once.
+        verify(fn() => $storage->release(Arg::any()), times: 1);
     }
 
     public function theRestOfTheBatchSurvivesAOneShotFaultOnItsRelease(): void
@@ -152,7 +150,7 @@ final class ProcessorOneShotFaultTest
         );
         $publisher->arm('terminal');
         $faults->arm('markFailed');
-        $faults->arm('save');
+        $faults->arm('release');
 
         $caught = null;
 
@@ -163,7 +161,7 @@ final class ProcessorOneShotFaultTest
         }
 
         Assert::instanceOf($caught, InjectedFault::class);
-        Assert::same($faults->fired(), ['markFailed', 'save']);
+        Assert::same($faults->fired(), ['markFailed', 'release']);
         Assert::same($inner->getById('m0')?->getStatus(), OutboxStatus::Failed);
         Assert::same($inner->getById('m1')?->getStatus(), OutboxStatus::Pending);
         Assert::same($inner->getById('m1')?->getAttempts(), 0);

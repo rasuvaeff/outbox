@@ -15,18 +15,20 @@ composer require rasuvaeff/outbox
 - Core has no DB dependency. Implement `StorageInterface` for persistence.
 - DB storage lives in `rasuvaeff/yii3-outbox-db`.
 - `OutboxMessage` is immutable. Use `withStatus()` and `withAttempt(DateTimeImmutable)`.
-- `Processor::process()` fetches messages via `claim()` (safe for concurrent workers) and increments attempts before calling publisher.
+- `Processor::process()` fetches messages via `claimReady()` (safe for concurrent workers) and increments attempts before calling publisher.
 - `priority` (default 0, kept by every `with*()`): a storage hands out higher priorities first, then oldest first; strict, no aging — give it only to low-volume types that never fill a claim, or everything below starves. `yii3-outbox-db` 2.6+ stores and orders it.
 - `Processor` claims **every** type unless constructed with `types: [...]`. On a storage shared with another consumer that claims by type (e.g. `yii3-outbox-clickhouse`), an unscoped `Processor` acknowledges that consumer's messages — scope each processor to the types it owns.
 - `PublishException::terminal(...)` (or `terminal: true`) marks the message `Failed` at once, whatever the attempt count; a plain `PublishException` is retried per `RetryPolicy`.
-- Optional storage capabilities, each an interface extending `StorageInterface` and detected with `instanceof`: `BatchSavingStorageInterface::saveBatch()` (used by `Outbox::recordMany()`), `RequeueableStorageInterface::findFailed()/requeue()` (used by `Outbox::requeueFailed()`), `StatsAwareStorageInterface::stats(): OutboxStats`. `InMemoryStorage` implements all of them.
-- A storage may implement `RetryAwareStorageInterface` (extends `StorageInterface`); `Processor` then claims via `claimReady()` and messages still in backoff are never claimed. Without it, `Processor` falls back to `claim()` and filters in PHP — same result, two writes per backing-off message per iteration.
-- A storage may implement `BatchAcknowledgingStorageInterface` (extends `StorageInterface`): `markPublishedBatch(list<OutboxMessage>)` marks them all `Published` in one statement. Batching consumers (`yii3-outbox-clickhouse`) use it via `instanceof` and fall back to per-message `markPublished()`. Keep-vs-delete of acknowledged rows is the storage's policy and must apply to `markPublished()` too.
-- Failed publish keeps message as `Pending` if retries remain; marks `Failed` when exhausted.
+- Two kinds of storage writes, never to be confused. `save()` / `saveBatch()` **record** a message (the application's, through `Outbox`; `save()` inserts or replaces by id). `release()`, `markFailed()`, `markPublished()`, `markPublishedBatch()` record what a **worker** did with a claimed message and are **update-only**: they never create a row, so a message deleted while it was being delivered cannot come back.
+- `claimReady()` stamps each returned copy with a claim token (`OutboxMessage::getClaimToken()`). `release()` and `markFailed()` are fenced by it and return `false` when the claim was lost (released as stale and taken over, row deleted or re-recorded): nothing is written. `markPublished()` is deliberately NOT fenced — the delivery happened. `Processor` logs a refusal as the warning `Outbox message claim was lost before its outcome was recorded` and moves on.
+- Never put a claimed message back with `save()` — use `release()`.
+- `ManageableStorageInterface` (extends `StorageInterface`) is the operator's side: `stats()`, `findFailed()`, `requeue()`, `findStaleClaims()`, `releaseStaleClaims()`, `deleteByStatus()`, `deleteByAggregate()`. `InMemoryStorage` and `yii3-outbox-db` implement it; `Outbox::requeueFailed()` needs it.
+- Keep-vs-delete of acknowledged rows is the storage's policy and applies to `markPublished()` and `markPublishedBatch()` alike. `Processor` acknowledges one message at a time; a consumer that delivers a batch as a unit uses `markPublishedBatch()`.
+- Failed publish releases the message back to `Pending` if retries remain; marks `Failed` when exhausted.
 - Every claimed message leaves `Processing`. A message claimed with attempts already spent is marked `Failed` on sight (it can never be retried and nothing else would terminate it).
 - A publisher throwing anything other than `PublishException` is rethrown by `process()`; before that the current message is persisted per the retry policy and the rest of the claimed batch is released back to `Pending`, so nothing is stranded in `Processing`.
 - Storage failures behave the same way. `markPublished()` throwing after a successful `publish()` sends the message back to `Pending` and it is published again on a later run: delivery is at-least-once and the message id is the consumer's dedup key. That branch logs `Outbox message was published but could not be marked published`, not the publisher warning.
-- A failed outcome write (`save()` after a retryable failure, `markFailed()` after a terminal one or on an exhausted message) still ends with the message written with its intended outcome, the spent attempt counted.
+- A failed outcome write (`release()` after a retryable failure, `markFailed()` after a terminal one or on an exhausted message) still ends with the message written with its intended outcome, the spent attempt counted.
 - The release is best-effort: it needs the same storage that may have aborted the batch. Each of its writes (the current message's outcome, every message put back) gets a second try, so one failed call does not strand a row; a storage that stays down leaves rows `Processing`. Its own failures are logged (`Failed to release a claimed outbox message`, `Failed to persist an outbox message while aborting the batch`), never thrown — `process()` always propagates the exception that aborted the batch, not one raised while reacting to it.
 - `Processor` and `Outbox` require a `Psr\Clock\ClockInterface` implementation.
 - Message id: pass `id:` (the domain event's id) to keep republishes deduplicable,
@@ -64,14 +66,13 @@ interface MessageIdGeneratorInterface
 
 use Rasuvaeff\Outbox\OutboxMessageDraft;
 
-// several messages: one clock read; saveBatch() when the storage is a
-// BatchSavingStorageInterface, one save() each otherwise; [] touches nothing
+// several NEW messages: one clock read, one saveBatch(); [] touches nothing
 $messages = $outbox->recordMany([
     new OutboxMessageDraft(type: 'order.created', payload: $json, aggregateId: 'order-42'),
     new OutboxMessageDraft(type: 'order.paid', payload: $json, id: $event->getId()),
 ]); // list<OutboxMessage>, order preserved
 
-// Failed -> Pending with attempts reset; needs RequeueableStorageInterface,
+// Failed -> Pending with attempts reset; needs ManageableStorageInterface,
 // LogicException otherwise. Returns how many moved.
 $moved = $outbox->requeueFailed(types: ['order.created'], limit: 500);
 ```
@@ -132,75 +133,80 @@ enum OutboxStatus: string
 ```php
 interface StorageInterface
 {
+    // RECORD (application, via Outbox). Insert, or replace the row with the same id
+    // and drop its claim. Must commit with the business write. Not for workers.
     public function save(OutboxMessage $message): void;
-    // findPending must return Pending messages, including those with attempts > 0
-    // $types filters by message type (empty = all); lets several consumers share one outbox
+
+    // Record several NEW messages in as few writes as possible. A duplicate id is
+    // the backend's error. Empty list is a no-op.
+    /** @param list<OutboxMessage> $messages */
+    public function saveBatch(array $messages): void;
+
+    // Read-only listing; $types filters by message type (empty = all). Not for workers.
     public function findPending(array $types = [], int $limit = 1000): array;
-    // claim atomically transitions up to $limit Pending messages to Processing and returns them,
-    // ordered by priority DESC, createdAt ASC (equal priorities = time order, as before).
-    // Use it (not findPending) for concurrent workers. Every claimed message must end in
-    // markPublished(), markFailed(), or save($msg->withStatus(Pending)) — never stay Processing.
-    public function claim(array $types = [], int $limit = 1000): array;
+
+    // Atomically moves up to $limit Pending messages to Processing and returns them,
+    // each ->withClaimToken(<token of this call>), ordered by priority DESC, createdAt ASC.
+    // Take a message when ANY holds:
+    //   attempts >= $maxAttempts            <- mandatory: nothing else can ever
+    //                                          terminate an exhausted message
+    //   lastAttemptAt IS NULL
+    //   lastAttemptAt <= $readyThreshold    (from RetryPolicy::readyThreshold($now);
+    //                                        do not rebuild the delay in the backend)
+    // Every claimed message must end in markPublished(), markFailed() or release().
+    public function claimReady(
+        DateTimeImmutable $readyThreshold,
+        int $maxAttempts,
+        array $types = [],
+        int $limit = 1000,
+    ): array;
+
+    // Claimed -> Pending, keeping the copy's attempts/lastAttemptAt; drops the claim.
+    // UPDATE-ONLY, FENCED: row must be Processing and (if the copy has a token) hold
+    // that token. false = claim lost, nothing written.
+    public function release(OutboxMessage $message): bool;
+
+    // UPDATE-ONLY, NOT fenced: a delivered message is delivered. Never creates a row.
     public function markPublished(OutboxMessage $message): void;
-    public function markFailed(OutboxMessage $message): void;
+
+    /** @param list<OutboxMessage> $messages */
+    public function markPublishedBatch(array $messages): void;
+
+    // UPDATE-ONLY, FENCED. With a token: row Processing under that token.
+    // Without one: row Pending or Processing. false = refused, nothing written.
+    public function markFailed(OutboxMessage $message): bool;
+
     public function getById(string $id): ?OutboxMessage;
 }
 ```
 
-### BatchAcknowledgingStorageInterface
+### ManageableStorageInterface / OutboxStats
 
-Optional. Implement it when the backend can acknowledge many messages in one
-statement. A batching consumer detects it with `instanceof`; `Processor` does
-not use it.
+The operator's side. Implemented by `InMemoryStorage` and `rasuvaeff/yii3-outbox-db`.
 
 ```php
-interface BatchAcknowledgingStorageInterface extends StorageInterface
+interface ManageableStorageInterface extends StorageInterface
 {
-    // As markPublished() for each message, in as few writes as possible.
-    // Keep-as-Published vs. delete is the storage's policy and must match
-    // markPublished(). Empty list is a no-op.
-    /** @param list<OutboxMessage> $messages */
-    public function markPublishedBatch(array $messages): void;
-}
-```
+    public function stats(): OutboxStats;                                    // a gauge, not a ledger
 
-### BatchSavingStorageInterface
-
-Optional. `Outbox::recordMany()` uses it when present.
-
-```php
-interface BatchSavingStorageInterface extends StorageInterface
-{
-    // Same contract as save(), one statement. Empty list is a no-op.
-    /** @param list<OutboxMessage> $messages */
-    public function saveBatch(array $messages): void;
-}
-```
-
-### RequeueableStorageInterface
-
-Optional. `Outbox::requeueFailed()` drives it.
-
-```php
-interface RequeueableStorageInterface extends StorageInterface
-{
-    /** @param list<string> $types  @return list<OutboxMessage> Failed messages, oldest first where ordered */
+    /** @param list<string> $types  @return list<OutboxMessage> Failed messages, in claim order */
     public function findFailed(array $types = [], int $limit = 1000): array;
 
     // Failed -> Pending, attempts 0, lastAttemptAt null (OutboxMessage::withAttemptsReset()).
     // false, and nothing changed, when the storage no longer holds the message as Failed.
     public function requeue(OutboxMessage $message): bool;
-}
-```
 
-### StatsAwareStorageInterface / OutboxStats
+    // Processing messages claimed before the threshold (or with no claim time on record).
+    public function findStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000): array;
 
-Optional. One aggregate query; a gauge, not a ledger.
+    // Puts them back to Pending without spending an attempt; returns how many.
+    public function releaseStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000): int;
 
-```php
-interface StatsAwareStorageInterface extends StorageInterface
-{
-    public function stats(): OutboxStats;
+    public function deleteByStatus(OutboxStatus $status, ?DateTimeImmutable $olderThan = null): int;
+
+    // Every message of these aggregates, whatever its status; [] deletes nothing.
+    /** @param list<string> $aggregateIds  @param list<string> $types empty = all types */
+    public function deleteByAggregate(array $aggregateIds, array $types = []): int;
 }
 
 $stats = $storage->stats();
@@ -210,35 +216,6 @@ $stats->total();                          // int
 $stats->countOf(OutboxStatus::Failed);    // int
 $stats->oldestPendingAgeSeconds($now);    // ?int, never negative
 ```
-
-### RetryAwareStorageInterface
-
-Optional. Implement it when the backend can apply the retry policy inside the
-claim itself. `Processor` detects it with `instanceof` and uses it automatically.
-
-```php
-interface RetryAwareStorageInterface extends StorageInterface
-{
-    // Like claim(), plus: skip messages still waiting for their next attempt.
-    // Take a message when ANY holds:
-    //   attempts >= $maxAttempts            <- mandatory: nothing else can ever
-    //                                          terminate an exhausted message
-    //   lastAttemptAt IS NULL
-    //   lastAttemptAt <= $readyThreshold
-    // $readyThreshold comes from RetryPolicy::readyThreshold($now) — do not
-    // reconstruct the delay inside the backend.
-    public function claimReady(
-        DateTimeImmutable $readyThreshold,
-        int $maxAttempts,
-        array $types = [],
-        int $limit = 1000,
-    ): array;
-}
-```
-
-Implemented by `rasuvaeff/yii3-outbox-db`. Two consequences: `ProcessingResult::$skipped`
-reads `0` (nothing is claimed only to be discarded), and an exhausted message is
-terminated up to `delaySeconds` later than before.
 
 ### PublisherInterface
 
@@ -270,7 +247,7 @@ $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
 $policy->shouldRetry($message);             // bool — attempts < maxAttempts?
 $policy->isReadyForRetry($message, $now);   // bool — delay elapsed?
 $policy->readyThreshold($now);              // DateTimeImmutable — now minus delaySeconds;
-                                           // feeds RetryAwareStorageInterface::claimReady()
+                                           // feeds StorageInterface::claimReady()
 ```
 
 ### Processor
@@ -291,7 +268,7 @@ $processor = new Processor(
 $result = $processor->process();
 $result->published; // int
 $result->failed;    // int — publish failures this run plus messages claimed with no attempts left
-$result->skipped;   // int — claimed but not ready for retry; 0 against a RetryAwareStorageInterface
+$result->skipped;   // int — claimed but not ready for retry; 0 when the storage applies the backoff in the claim
 $result->total();   // int
 ```
 
