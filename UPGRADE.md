@@ -1,5 +1,59 @@
 # Upgrade guide
 
+## 0.1 → 1.0
+
+Three changes; the first and the third concern only code that implements or
+calls a storage directly.
+
+### `claimReady()` takes the moment of the call and a map of thresholds
+
+```php
+// before
+$storage->claimReady($policy->readyThreshold($now), $policy->getMaxAttempts(), $types, $limit);
+
+// after
+$storage->claimReady($now, $policy->readyThresholds($now), $policy->getMaxAttempts(), $types, $limit);
+```
+
+`RetryPolicy::readyThreshold()` is gone; `readyThresholds()` returns
+`[attempt count => DateTimeImmutable]`. `Processor` does this for you.
+
+If you implement `StorageInterface`:
+
+- The readiness condition reads the map: a message uses the threshold of the
+  highest key at or below its attempt count, the lowest key below that, and
+  nothing is held back when the map is empty. With the shipped `RetryPolicy`
+  the map has one entry and the result is what the single threshold gave.
+- Record `$now` as the time of the claim instead of reading a clock of your
+  own.
+
+Take the updated storage package rather than patching: `rasuvaeff/outbox-pdo`,
+`rasuvaeff/yii3-outbox-db`.
+
+`InMemoryStorage` no longer takes a clock: `new InMemoryStorage()`.
+
+### `saveBatch()` refuses a repeated id with `DuplicateMessageException`
+
+An id the storage already holds, or one that occurs twice in the list, throws
+`Rasuvaeff\Outbox\DuplicateMessageException`, and nothing of the list is
+recorded. `InMemoryStorage` used to replace the stored message silently; a
+database storage failed with its driver's error. A test that relied on
+`recordMany()` replacing a message has to record under a new id.
+
+### An empty `types` list of `Processor` claims nothing
+
+`Processor`'s `types` argument is now `?array`, `null` by default. `null` means
+every type, as the empty list used to; an empty list now means none.
+
+- You never pass `types`, or pass a non-empty list: nothing to do.
+- You pass `types: []` to mean "everything": drop the argument or pass `null`.
+- You pass a computed list: an empty result now makes `process()` claim
+  nothing instead of everything. That is almost certainly what the code meant.
+
+The storage methods (`claimReady()`, `findPending()`, `findFailed()`,
+`deleteByAggregate()`) and `Outbox::requeueFailed()` are unchanged: there an
+empty list still means all types.
+
 ## From `rasuvaeff/yii3-outbox` 1.8.3 to `rasuvaeff/outbox`
 
 The package was renamed; the code is the same.

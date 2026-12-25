@@ -54,9 +54,9 @@ final class FaultyStorage implements StorageInterface
     }
 
     #[\Override]
-    public function claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000): array
+    public function claimReady(DateTimeImmutable $now, array $readyThresholds, int $maxAttempts, array $types = [], int $limit = 1000): array
     {
-        return $this->faults->around('claim', fn(): array => $this->inner->claimReady($readyThreshold, $maxAttempts, $types, $limit), $this->lose(...));
+        return $this->faults->around('claim', fn(): array => $this->inner->claimReady($now, $readyThresholds, $maxAttempts, $types, $limit), $this->lose(...));
     }
 
     #[\Override]

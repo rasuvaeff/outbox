@@ -6,6 +6,7 @@ namespace Rasuvaeff\Outbox\Tests;
 
 use DateTimeImmutable;
 use InvalidArgumentException;
+use Rasuvaeff\Outbox\InMemoryStorage;
 use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\Outbox\RetryPolicy;
 use Rasuvaeff\PropertyTesting\ArbitraryInterface;
@@ -209,14 +210,17 @@ final class RetryPolicyTest
         ];
     }
 
-    public function readyThresholdSubtractsTheDelay(): void
+    /**
+     * One delay after every attempt: one threshold, under the first attempt
+     * count, which a storage applies to every other count as well.
+     */
+    public function readyThresholdsHoldOneEntryThatSubtractsTheDelay(): void
     {
         $now = new DateTimeImmutable('2026-06-01 12:00:00');
+        $thresholds = $this->fixture->readyThresholds($now);
 
-        Assert::same(
-            $this->fixture->readyThreshold($now)->format('Y-m-d H:i:s'),
-            '2026-06-01 11:59:00',
-        );
+        Assert::same(array_keys($thresholds), [1]);
+        Assert::same($thresholds[1]->format('Y-m-d H:i:s'), '2026-06-01 11:59:00');
     }
 
     public function readyThresholdOfAZeroDelayPolicyIsNow(): void
@@ -224,14 +228,14 @@ final class RetryPolicyTest
         $now = new DateTimeImmutable('2026-06-01 12:00:00.123456');
 
         Assert::same(
-            (new RetryPolicy(delaySeconds: 0))->readyThreshold($now)->format('Y-m-d H:i:s.u'),
+            (new RetryPolicy(delaySeconds: 0))->readyThresholds($now)[1]->format('Y-m-d H:i:s.u'),
             '2026-06-01 12:00:00.123456',
         );
     }
 
     /**
      * The whole pushdown rests on this equivalence: a storage that filters on
-     * `readyThreshold()` selects exactly the messages `isReadyForRetry()` would
+     * `readyThresholds()` selects exactly the messages `isReadyForRetry()` would
      * have accepted. If the two ever disagree, a message is either attempted
      * early or never claimed at all — and only this test would notice, because
      * `Processor` runs one path and the backend the other.
@@ -258,8 +262,12 @@ final class RetryPolicyTest
             ->withLastAttemptAt($lastAttemptAt)
             ->build();
 
+        // what a storage does with the map, minus the exhausted clause: claim
+        // through the reference storage and see whether the message came back
+        $storage = new InMemoryStorage();
+        $storage->save($message);
         $viaThreshold = $attempts < $maxAttempts
-            && ($lastAttemptAt === null || $lastAttemptAt <= $policy->readyThreshold($now));
+            && $storage->claimReady($now, $policy->readyThresholds($now), $maxAttempts) !== [];
 
         Classify::cover($policy->isReadyForRetry($message, $now), 'ready', 20);
         Classify::cover(!$policy->isReadyForRetry($message, $now), 'not ready', 20);

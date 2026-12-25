@@ -33,7 +33,7 @@ $clock = new class implements ClockInterface {
     }
 };
 
-$storage = new InMemoryStorage($clock);
+$storage = new InMemoryStorage();
 $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
 
 $fastPublisher = new class implements PublisherInterface {

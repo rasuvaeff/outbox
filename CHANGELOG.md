@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.0 — 2026-12-25
+
+The public API is frozen from here on. See UPGRADE.md.
+
+- **Breaking: `StorageInterface::claimReady(now, readyThresholds, maxAttempts, types, limit)`.** The storage gets the moment of the call and a map `attempt count => threshold` instead of one threshold. One threshold could only express a fixed delay, so a delay that grows with the attempt count would have needed another signature — a major of the core and of every storage. The map leaves room for it: `RetryPolicy::readyThresholds()` replaces `readyThreshold()` and, with its single delay, returns one entry. A storage records `$now` as the time of the claim, so the thresholds and the age of a claim are measured by one clock; `InMemoryStorage` therefore takes no clock any more.
+- **Breaking: `saveBatch()` refuses a repeated id with the new `DuplicateMessageException`** — for an id the storage already holds and for one that occurs twice in the list — and records nothing of the list. The contract always said a batch never replaces, but `InMemoryStorage` replaced silently and the kind of error was left to the backend, so a test green on the reference storage failed on a database.
+- **Breaking: `Processor(types: [])` claims nothing.** The argument is now `?array` with `null` as the default: `null` is every type, an empty list is a scope with nothing in it. An empty list used to mean every type, so a scope computed at runtime — the types that have a subscriber — turned into "claim the whole outbox" the moment it came out empty, and a publisher with nothing to do for those messages acknowledged them. Code that never passes `types`, or passes a non-empty list, is unaffected. The storage methods and `Outbox::requeueFailed()` keep reading an empty list as all types.
+- The documentation names both database storages, `rasuvaeff/outbox-pdo` and `rasuvaeff/yii3-outbox-db`, and no longer describes ids and defaults in terms of the package's previous name.
+
 ## 0.1.0 — 2026-12-24
 
 - First release under the new name. This is `rasuvaeff/yii3-outbox` 1.8.3 moved to `rasuvaeff/outbox`: the package never depended on Yii, and the name now says so. The namespace is `Rasuvaeff\Outbox` (was `Rasuvaeff\Yii3Outbox`); classes, behaviour, statuses and the `Serializer` format are unchanged. There are no class aliases, and the package declares a `conflict` with `rasuvaeff/yii3-outbox`, so the two cannot be installed side by side. See `UPGRADE.md`. The history up to 1.8.3 stays in the [yii3-outbox changelog](https://github.com/rasuvaeff/yii3-outbox/blob/master/CHANGELOG.md).

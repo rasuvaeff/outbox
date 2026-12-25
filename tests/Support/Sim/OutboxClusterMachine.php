@@ -67,7 +67,7 @@ final class OutboxClusterMachine
         $this->clock = new SimClock();
         $this->faults = new Faults();
         $this->trace = new Trace();
-        $this->storage = new FaultyStorage(new InMemoryStorage($this->clock), $this->faults);
+        $this->storage = new FaultyStorage(new InMemoryStorage(), $this->faults);
         $this->publisher = new RecordingPublisher();
         $policy = new RetryPolicy(maxAttempts: self::MAX_ATTEMPTS, delaySeconds: self::DELAY_SECONDS);
         $this->workers = [

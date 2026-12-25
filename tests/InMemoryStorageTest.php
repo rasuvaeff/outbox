@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Rasuvaeff\Outbox\Tests;
 
 use DateTimeImmutable;
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\InMemoryStorage;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStatus;
@@ -339,7 +340,7 @@ final class InMemoryStorageTest
 
         $ids = array_map(
             static fn(OutboxMessage $message): string => $message->getId(),
-            $this->fixture->claimReady(readyThreshold: $t0->modify('+1 minute'), maxAttempts: 3),
+            $this->fixture->claimReady(now: $t0->modify('+2 minutes'), readyThresholds: [1 => $t0->modify('+1 minute')], maxAttempts: 3),
         );
 
         Assert::same($ids, ['urgent', 'bulk'], 'backoff still filters; the rest keeps priority order');
@@ -415,7 +416,7 @@ final class InMemoryStorageTest
     {
         $this->fixture->save(OutboxMessageBuilder::create()->withId('fresh')->withStatus(OutboxStatus::Pending)->build());
 
-        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 11:59:00'), 3);
+        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 12:00:00'), [1 => new DateTimeImmutable('2026-06-01 11:59:00')], 3);
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'fresh');
@@ -433,7 +434,7 @@ final class InMemoryStorageTest
                 ->build(),
         );
 
-        Assert::same($this->fixture->claimReady(new DateTimeImmutable('2026-06-01 11:59:00'), 3), []);
+        Assert::same($this->fixture->claimReady(new DateTimeImmutable('2026-06-01 12:00:00'), [1 => new DateTimeImmutable('2026-06-01 11:59:00')], 3), []);
         Assert::same($this->fixture->getById('recent')?->getStatus(), OutboxStatus::Pending);
     }
 
@@ -448,7 +449,7 @@ final class InMemoryStorageTest
                 ->build(),
         );
 
-        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 11:59:00'), 3);
+        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 12:00:00'), [1 => new DateTimeImmutable('2026-06-01 11:59:00')], 3);
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'boundary');
@@ -470,7 +471,7 @@ final class InMemoryStorageTest
                 ->build(),
         );
 
-        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 11:59:00'), 3);
+        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 12:00:00'), [1 => new DateTimeImmutable('2026-06-01 11:59:00')], 3);
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'exhausted');
@@ -488,7 +489,7 @@ final class InMemoryStorageTest
         );
         $this->fixture->save(OutboxMessageBuilder::create()->withId('ready')->withStatus(OutboxStatus::Pending)->build());
 
-        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 11:59:00'), 3);
+        $claimed = $this->fixture->claimReady(new DateTimeImmutable('2026-06-01 12:00:00'), [1 => new DateTimeImmutable('2026-06-01 11:59:00')], 3);
 
         Assert::count($claimed, 1);
         Assert::same($claimed[0]->getId(), 'ready');
@@ -501,7 +502,8 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('exp2')->withType('ab.exposure')->build());
 
         $claimed = $this->fixture->claimReady(
-            new DateTimeImmutable('2026-06-01 11:59:00'),
+            new DateTimeImmutable('2026-06-01 12:00:00'),
+            [1 => new DateTimeImmutable('2026-06-01 11:59:00')],
             3,
             ['ab.exposure'],
             1,
@@ -517,7 +519,7 @@ final class InMemoryStorageTest
         $this->fixture->save(OutboxMessageBuilder::create()->withId('proc')->withStatus(OutboxStatus::Processing)->build());
         $this->fixture->save(OutboxMessageBuilder::create()->withId('pub')->withStatus(OutboxStatus::Published)->build());
 
-        Assert::same($this->fixture->claimReady(new DateTimeImmutable('2026-06-01 11:59:00'), 3), []);
+        Assert::same($this->fixture->claimReady(new DateTimeImmutable('2026-06-01 12:00:00'), [1 => new DateTimeImmutable('2026-06-01 11:59:00')], 3), []);
     }
 
     public function saveBatchPersistsEveryMessage(): void
@@ -530,6 +532,50 @@ final class InMemoryStorageTest
         Assert::count($this->fixture, 2);
         Assert::same($this->fixture->getById('msg-1'), $first);
         Assert::same($this->fixture->getById('msg-2'), $second);
+    }
+
+    /**
+     * A batch records new messages only. An id the storage already holds is
+     * refused, and nothing of the batch is recorded — the stored message keeps
+     * its payload instead of being replaced.
+     */
+    public function saveBatchRefusesAnIdTheStorageAlreadyHolds(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('taken')->withType('first')->build());
+        $thrown = null;
+
+        try {
+            $this->fixture->saveBatch([
+                OutboxMessageBuilder::create()->withId('new')->build(),
+                OutboxMessageBuilder::create()->withId('taken')->withType('second')->build(),
+            ]);
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->messageId, 'taken');
+        Assert::same($thrown?->getMessage(), 'A message with the id "taken" is already recorded');
+        Assert::same($this->fixture->getById('taken')?->getType(), 'first');
+        Assert::null($this->fixture->getById('new'));
+        Assert::count($this->fixture, 1);
+    }
+
+    public function saveBatchRefusesAnIdThatOccursTwiceInTheList(): void
+    {
+        $thrown = null;
+
+        try {
+            $this->fixture->saveBatch([
+                OutboxMessageBuilder::create()->withId('a')->build(),
+                OutboxMessageBuilder::create()->withId('b')->build(),
+                OutboxMessageBuilder::create()->withId('a')->build(),
+            ]);
+        } catch (DuplicateMessageException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->messageId, 'a');
+        Assert::count($this->fixture, 0);
     }
 
     public function saveBatchWithEmptyListChangesNothing(): void
@@ -813,11 +859,11 @@ final class InMemoryStorageTest
     public function releaseIsRefusedOnceAnotherWorkerHoldsTheClaim(): void
     {
         $clock = new SimClock();
-        $storage = new InMemoryStorage($clock);
+        $storage = new InMemoryStorage();
         $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
-        $slow = $this->claimFrom($storage)[0];
+        $slow = $this->claimFrom($storage, $clock->now())[0];
         $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
-        $fast = $this->claimFrom($storage)[0];
+        $fast = $this->claimFrom($storage, $clock->now())[0];
 
         Assert::false($storage->release($slow->withAttempt($clock->now())));
         Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Processing);
@@ -880,11 +926,11 @@ final class InMemoryStorageTest
     public function markFailedIsRefusedOnceAnotherWorkerHoldsTheClaim(): void
     {
         $clock = new SimClock();
-        $storage = new InMemoryStorage($clock);
+        $storage = new InMemoryStorage();
         $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
-        $slow = $this->claimFrom($storage)[0];
+        $slow = $this->claimFrom($storage, $clock->now())[0];
         $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
-        $fast = $this->claimFrom($storage)[0];
+        $fast = $this->claimFrom($storage, $clock->now())[0];
 
         Assert::false($storage->markFailed($slow));
         Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Processing);
@@ -897,9 +943,9 @@ final class InMemoryStorageTest
     public function markFailedWithATokenIsRefusedForAReleasedRow(): void
     {
         $clock = new SimClock();
-        $storage = new InMemoryStorage($clock);
+        $storage = new InMemoryStorage();
         $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
-        $slow = $this->claimFrom($storage)[0];
+        $slow = $this->claimFrom($storage, $clock->now())[0];
         $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
 
         Assert::false($storage->markFailed($slow));
@@ -933,11 +979,11 @@ final class InMemoryStorageTest
     public function markPublishedLandsAfterTheClaimWasTakenOver(): void
     {
         $clock = new SimClock();
-        $storage = new InMemoryStorage($clock);
+        $storage = new InMemoryStorage();
         $storage->save(OutboxMessageBuilder::create()->withId('a')->build());
-        $slow = $this->claimFrom($storage)[0]->withAttempt($clock->now());
+        $slow = $this->claimFrom($storage, $clock->now())[0]->withAttempt($clock->now());
         $storage->releaseStaleClaims($clock->now()->modify('+1 second'));
-        $fast = $this->claimFrom($storage)[0];
+        $fast = $this->claimFrom($storage, $clock->now())[0];
 
         // the slow worker did deliver: its acknowledgement is right whoever
         // holds the row now
@@ -964,13 +1010,13 @@ final class InMemoryStorageTest
     public function staleClaimsAreThoseMadeBeforeTheThreshold(): void
     {
         $clock = new SimClock();
-        $storage = new InMemoryStorage($clock);
+        $storage = new InMemoryStorage();
         $storage->save(OutboxMessageBuilder::create()->withId('old')->build());
-        $this->claimFrom($storage);
+        $this->claimFrom($storage, $clock->now());
         $threshold = $clock->now();
         $clock->advance(60);
         $storage->save(OutboxMessageBuilder::create()->withId('fresh')->build());
-        $this->claimFrom($storage);
+        $this->claimFrom($storage, $clock->now());
 
         Assert::same($this->ids($storage->findStaleClaims($threshold)), []);
         Assert::same($this->ids($storage->findStaleClaims($threshold->modify('+1 second'))), ['old']);
@@ -998,13 +1044,13 @@ final class InMemoryStorageTest
     public function releaseStaleClaimsPutsMessagesBackWithoutSpendingAnAttempt(): void
     {
         $clock = new SimClock();
-        $storage = new InMemoryStorage($clock);
+        $storage = new InMemoryStorage();
         $storage->save(OutboxMessageBuilder::create()->withId('a')->withAttempts(1)->withLastAttemptAt($clock->now()->modify('-1 hour'))->build());
         $storage->save(OutboxMessageBuilder::create()->withId('b')->build());
-        $this->claimFrom($storage);
+        $this->claimFrom($storage, $clock->now());
         $clock->advance(60);
         $storage->save(OutboxMessageBuilder::create()->withId('fresh')->build());
-        $this->claimFrom($storage);
+        $this->claimFrom($storage, $clock->now());
 
         Assert::same($storage->releaseStaleClaims($clock->now(), limit: 1), 1);
         Assert::same($storage->releaseStaleClaims($clock->now()), 1);
@@ -1107,12 +1153,89 @@ final class InMemoryStorageTest
         Assert::same($this->claim()[0]->getClaimToken(), 'claim-1');
     }
 
+    // --- thresholds per attempt count ------------------------------------------
+
+    /**
+     * The map says, for an attempt count, how recent the last attempt may be.
+     * The highest key at or below a message's attempt count applies, the
+     * lowest key covers every smaller count, and the order the map was built
+     * in does not matter.
+     *
+     * @param array<int, string> $thresholds attempt count => threshold
+     */
+    #[DataProvider('thresholdProvider')]
+    public function theThresholdOfAMessageIsChosenByItsAttemptCount(array $thresholds, int $attempts, string $lastAttemptAt, bool $claimed): void
+    {
+        $this->fixture->save(
+            OutboxMessageBuilder::create()->withId('m')->withAttempts($attempts)->withLastAttemptAt(new DateTimeImmutable($lastAttemptAt))->build(),
+        );
+
+        $messages = $this->fixture->claimReady(
+            now: new DateTimeImmutable('2026-06-01 12:00:00'),
+            readyThresholds: array_map(static fn(string $at): DateTimeImmutable => new DateTimeImmutable($at), $thresholds),
+            maxAttempts: 10,
+        );
+
+        Assert::same($messages !== [], $claimed);
+    }
+
+    public static function thresholdProvider(): iterable
+    {
+        // one minute after the first attempt, ten after the second, an hour from the third on
+        $growing = [1 => '2026-06-01 11:59:00', 2 => '2026-06-01 11:50:00', 3 => '2026-06-01 11:00:00'];
+
+        yield 'first attempt, a minute ago exactly' => [$growing, 1, '2026-06-01 11:59:00', true];
+        yield 'first attempt, a second short' => [$growing, 1, '2026-06-01 11:59:01', false];
+        yield 'second attempt, ten minutes ago exactly' => [$growing, 2, '2026-06-01 11:50:00', true];
+        yield 'second attempt, ready by the first threshold only' => [$growing, 2, '2026-06-01 11:55:00', false];
+        yield 'third attempt, an hour ago exactly' => [$growing, 3, '2026-06-01 11:00:00', true];
+        yield 'third attempt, ready by the second threshold only' => [$growing, 3, '2026-06-01 11:30:00', false];
+        yield 'a count above the highest key takes the highest' => [$growing, 7, '2026-06-01 11:30:00', false];
+        yield 'a count above the highest key, waited long enough' => [$growing, 7, '2026-06-01 10:59:59', true];
+        yield 'a count below the lowest key takes the lowest' => [[2 => '2026-06-01 11:50:00', 3 => '2026-06-01 11:00:00'], 1, '2026-06-01 11:55:00', false];
+        yield 'a count below the lowest key, waited long enough' => [[2 => '2026-06-01 11:50:00', 3 => '2026-06-01 11:00:00'], 1, '2026-06-01 11:50:00', true];
+        yield 'the map is read by key, not by position' => [[3 => '2026-06-01 11:00:00', 1 => '2026-06-01 11:59:00', 2 => '2026-06-01 11:50:00'], 1, '2026-06-01 11:59:00', true];
+        yield 'the map is read by key, not by position: still waiting' => [[3 => '2026-06-01 11:00:00', 1 => '2026-06-01 11:59:00', 2 => '2026-06-01 11:50:00'], 3, '2026-06-01 11:30:00', false];
+        yield 'an empty map holds nothing back' => [[], 4, '2026-06-01 12:00:00', true];
+    }
+
+    public function anExhaustedMessageIsClaimedWhateverTheThresholdsSay(): void
+    {
+        $this->fixture->save(
+            OutboxMessageBuilder::create()->withId('m')->withAttempts(3)->withLastAttemptAt(new DateTimeImmutable('2026-06-01 12:00:00'))->build(),
+        );
+
+        $messages = $this->fixture->claimReady(
+            now: new DateTimeImmutable('2026-06-01 12:00:00'),
+            readyThresholds: [1 => new DateTimeImmutable('2026-06-01 11:00:00')],
+            maxAttempts: 3,
+        );
+
+        Assert::same($this->ids($messages), ['m']);
+    }
+
+    /**
+     * The claim is stamped with the moment the caller passed, not with a clock
+     * of the storage's own: the thresholds and the age of a claim are measured
+     * by one clock.
+     */
+    public function aClaimIsStampedWithTheMomentTheCallerPassed(): void
+    {
+        $this->fixture->save(OutboxMessageBuilder::create()->withId('m')->build());
+        $at = new DateTimeImmutable('2020-01-01 00:00:00');
+
+        $this->fixture->claimReady(now: $at, readyThresholds: [], maxAttempts: 3);
+
+        Assert::same($this->fixture->findStaleClaims($at), []);
+        Assert::same($this->ids($this->fixture->findStaleClaims($at->modify('+1 second'))), ['m']);
+    }
+
     /**
      * @return list<OutboxMessage>
      */
-    private function claimFrom(InMemoryStorage $storage): array
+    private function claimFrom(InMemoryStorage $storage, ?DateTimeImmutable $now = null): array
     {
-        return $storage->claimReady(readyThreshold: new DateTimeImmutable('@4102444800'), maxAttempts: 1000);
+        return $storage->claimReady(now: $now ?? new DateTimeImmutable(), readyThresholds: [], maxAttempts: 1000);
     }
 
     /**
@@ -1136,7 +1259,8 @@ final class InMemoryStorageTest
     private function claim(array $types = [], int $limit = 1000): array
     {
         return $this->fixture->claimReady(
-            readyThreshold: new DateTimeImmutable('@4102444800'),
+            now: new DateTimeImmutable(),
+            readyThresholds: [],
             maxAttempts: 1000,
             types: $types,
             limit: $limit,
