@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStatus;
+use Rasuvaeff\Outbox\RetryPolicy;
 use Rasuvaeff\Outbox\StorageInterface;
 
 /**
@@ -33,6 +35,17 @@ $storage = new class implements StorageInterface {
 
     public function saveBatch(array $messages): void
     {
+        $ids = [];
+
+        // new messages only, and all or nothing
+        foreach ($messages as $message) {
+            if (isset($this->messages[$message->getId()]) || isset($ids[$message->getId()])) {
+                throw new DuplicateMessageException($message->getId());
+            }
+
+            $ids[$message->getId()] = true;
+        }
+
         foreach ($messages as $message) {
             $this->save($message);
         }
@@ -49,8 +62,10 @@ $storage = new class implements StorageInterface {
      * A message still waiting out its backoff is left alone; one that has no
      * attempts left is handed out so that the caller can fail it.
      */
-    public function claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000): array
+    public function claimReady(DateTimeImmutable $now, array $readyThresholds, int $maxAttempts, array $types = [], int $limit = 1000): array
     {
+        ksort($readyThresholds);
+
         $token = 'claim-' . ++$this->claimBatches;
         $claimed = [];
 
@@ -61,8 +76,20 @@ $storage = new class implements StorageInterface {
 
             $lastAttemptAt = $message->getLastAttemptAt();
 
-            if ($message->getAttempts() < $maxAttempts && $lastAttemptAt !== null && $lastAttemptAt > $readyThreshold) {
-                continue;
+            if ($message->getAttempts() < $maxAttempts && $lastAttemptAt !== null && $readyThresholds !== []) {
+                // the threshold for this attempt count: the highest key at or
+                // below it, or the lowest key when the count is smaller still
+                $threshold = reset($readyThresholds);
+
+                foreach ($readyThresholds as $count => $candidate) {
+                    if ($count <= $message->getAttempts()) {
+                        $threshold = $candidate;
+                    }
+                }
+
+                if ($lastAttemptAt > $threshold) {
+                    continue;
+                }
             }
 
             $processing = $message->withStatus(OutboxStatus::Processing);
@@ -170,7 +197,8 @@ $storage = new class implements StorageInterface {
 };
 
 $claimAll = static fn(): array => $storage->claimReady(
-    readyThreshold: new DateTimeImmutable('2026-06-01 12:00:00'),
+    now: new DateTimeImmutable('2026-06-01 12:00:00'),
+    readyThresholds: (new RetryPolicy(maxAttempts: 3, delaySeconds: 0))->readyThresholds(new DateTimeImmutable('2026-06-01 12:00:00')),
     maxAttempts: 3,
     types: ['user.registered'],
 );

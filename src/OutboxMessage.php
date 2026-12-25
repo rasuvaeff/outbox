@@ -50,7 +50,7 @@ final readonly class OutboxMessage
 
     /**
      * @param ?string $id the domain event's identifier when the message mirrors
-     *                    one; null generates the historical random-hex format
+     *                    one; null generates 32 random hex characters
      */
     public static function create(
         string $type,

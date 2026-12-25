@@ -50,6 +50,10 @@ $exhausted = new \Rasuvaeff\Outbox\OutboxMessage(
 );
 echo "Exhausted — should retry: " . ($policy->shouldRetry($exhausted) ? 'yes' : 'no') . "\n";
 
-echo "\nThe same question as a boundary a storage can filter on:\n";
-echo '  readyThreshold(now) = ' . $policy->readyThreshold($now)->format('Y-m-d H:i:s') . "\n";
+echo "\nThe same question as boundaries a storage can filter on, by attempt count:\n";
+
+foreach ($policy->readyThresholds($now) as $attempts => $threshold) {
+    echo "  readyThresholds(now)[{$attempts}] = " . $threshold->format('Y-m-d H:i:s') . "\n";
+}
+
 echo "  a message last attempted at or before that instant is ready\n";

@@ -8,7 +8,6 @@ use ArrayIterator;
 use Countable;
 use DateTimeImmutable;
 use IteratorAggregate;
-use Psr\Clock\ClockInterface;
 use Traversable;
 
 /**
@@ -31,14 +30,6 @@ final class InMemoryStorage implements ManageableStorageInterface, IteratorAggre
     /** @var int<0, max> */
     private int $claimBatches = 0;
 
-    /**
-     * @param ?ClockInterface $clock stamps claims, for {@see findStaleClaims()};
-     *                               null reads the system clock
-     */
-    public function __construct(
-        private readonly ?ClockInterface $clock = null,
-    ) {}
-
     #[\Override]
     public function save(OutboxMessage $message): void
     {
@@ -50,6 +41,19 @@ final class InMemoryStorage implements ManageableStorageInterface, IteratorAggre
     #[\Override]
     public function saveBatch(array $messages): void
     {
+        $ids = [];
+
+        // all or nothing, as one INSERT of a database backend is
+        foreach ($messages as $message) {
+            $id = $message->getId();
+
+            if (isset($this->messages[$id]) || isset($ids[$id])) {
+                throw new DuplicateMessageException($id);
+            }
+
+            $ids[$id] = true;
+        }
+
         foreach ($messages as $message) {
             $this->save($message);
         }
@@ -118,7 +122,8 @@ final class InMemoryStorage implements ManageableStorageInterface, IteratorAggre
 
     #[\Override]
     public function claimReady(
-        DateTimeImmutable $readyThreshold,
+        DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
@@ -126,18 +131,11 @@ final class InMemoryStorage implements ManageableStorageInterface, IteratorAggre
         // one token per call, as a database backend writes one per UPDATE; a
         // counter keeps runs against this storage reproducible
         $token = 'claim-' . ($this->claimBatches + 1);
-        $now = $this->now();
         $eligible = array_filter(
             $this->inClaimOrder(),
-            function (OutboxMessage $message) use ($readyThreshold, $maxAttempts, $types): bool {
-                if ($message->getStatus() !== OutboxStatus::Pending || !$this->hasType($message, $types)) {
-                    return false;
-                }
-
-                $lastAttemptAt = $message->getLastAttemptAt();
-
-                return $message->getAttempts() >= $maxAttempts || $lastAttemptAt === null || $lastAttemptAt <= $readyThreshold;
-            },
+            fn(OutboxMessage $message): bool => $message->getStatus() === OutboxStatus::Pending
+                && $this->hasType($message, $types)
+                && $this->isReady($message, $readyThresholds, $maxAttempts),
         );
         $claimed = [];
 
@@ -372,8 +370,34 @@ final class InMemoryStorage implements ManageableStorageInterface, IteratorAggre
         return $ordered;
     }
 
-    private function now(): DateTimeImmutable
+    /**
+     * @param array<int, DateTimeImmutable> $readyThresholds
+     */
+    private function isReady(OutboxMessage $message, array $readyThresholds, int $maxAttempts): bool
     {
-        return $this->clock?->now() ?? new DateTimeImmutable();
+        $attempts = $message->getAttempts();
+        $lastAttemptAt = $message->getLastAttemptAt();
+
+        if ($attempts >= $maxAttempts || !$lastAttemptAt instanceof DateTimeImmutable) {
+            return true;
+        }
+
+        if ($readyThresholds === []) {
+            return true;
+        }
+
+        ksort($readyThresholds);
+        // below the lowest key the lowest threshold applies
+        $applicable = reset($readyThresholds);
+
+        // otherwise the highest key at or below this attempt count wins: the
+        // map ends where the delay stopped growing
+        foreach ($readyThresholds as $count => $threshold) {
+            if ($count <= $attempts) {
+                $applicable = $threshold;
+            }
+        }
+
+        return $lastAttemptAt <= $applicable;
     }
 }

@@ -218,7 +218,8 @@ final readonly class Processor
         }
 
         return $this->storage->claimReady(
-            readyThreshold: $this->retryPolicy->readyThreshold($now),
+            now: $now,
+            readyThresholds: $this->retryPolicy->readyThresholds($now),
             maxAttempts: $this->retryPolicy->getMaxAttempts(),
             types: $this->types ?? [],
             limit: $this->batchSize,

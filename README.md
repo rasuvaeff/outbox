@@ -41,7 +41,7 @@ $clock = new class implements ClockInterface {
     public function now(): DateTimeImmutable { return new DateTimeImmutable(); }
 };
 
-$storage = new InMemoryStorage(); // rasuvaeff/yii3-outbox-db for a real one
+$storage = new InMemoryStorage(); // rasuvaeff/outbox-pdo or rasuvaeff/yii3-outbox-db for a real one
 $outbox = new Outbox(storage: $storage, clock: $clock);
 
 $message = $outbox->record(
@@ -60,8 +60,8 @@ therefore yours:
 
 1. Call `record()` inside the same database transaction as the business write.
 2. Use a storage that writes through the same connection as your business
-   tables — `rasuvaeff/yii3-outbox-db` takes a `ConnectionInterface` for
-   exactly this reason.
+   tables — `rasuvaeff/outbox-pdo` takes the application's `\PDO` and
+   `rasuvaeff/yii3-outbox-db` a `ConnectionInterface` for exactly this reason.
 
 ```php
 $db->transaction(static function () use ($orders, $outbox, $order, $json): void {
@@ -83,9 +83,8 @@ database — or by a message broker — cannot provide this guarantee at all, an
 
 ### Message ids
 
-The message id is the primary key of the outbox table and, when messages are
-exported to ClickHouse, the deduplication key of the `ReplacingMergeTree`.
-Two ways to control it:
+The message id is the primary key of the outbox table and what a consumer
+downstream deduplicates on. Two ways to control it:
 
 **Pass the domain event's id** — the right choice whenever the message mirrors
 an event that already has an identifier. Republishing the same event then
@@ -102,7 +101,7 @@ $outbox->record(
 ```
 
 **Bind a generator** for messages that have no domain id. The default
-`RandomHexIdGenerator` keeps the historical format (32 random hex characters);
+`RandomHexIdGenerator` gives 32 random hex characters;
 a time-ordered id makes inserts append instead of scattering across InnoDB
 pages and gives batches a stable order:
 
@@ -131,8 +130,8 @@ $outbox = new Outbox(storage: $storage, clock: $clock, idGenerator: new Uuid7IdG
 ```
 
 The package ships no UUID implementation and depends on no UUID library —
-`id` is `VARCHAR(255)` in `rasuvaeff/yii3-outbox-db`, so any format fits and
-the choice stays yours.
+the bundled storages hold an id of up to 255 bytes, so any format fits and the
+choice stays yours.
 
 ### Recording several messages at once
 
@@ -179,8 +178,8 @@ The range is `OutboxMessage::MIN_PRIORITY`..`MAX_PRIORITY` (-32768..32767, a
 `SMALLINT` in every SQL backend); outside it the draft or message throws
 `InvalidArgumentException`. `Serializer` carries the field; JSON without it
 deserializes with priority 0.
-`InMemoryStorage` orders this way; `rasuvaeff/yii3-outbox-db` 2.6+ stores the
-column and orders the claim.
+`InMemoryStorage`, `rasuvaeff/outbox-pdo` and `rasuvaeff/yii3-outbox-db` all
+store the priority and order the claim by it.
 
 ### Implementing storage
 
@@ -218,11 +217,13 @@ final class DbStorage implements StorageInterface
 
     public function saveBatch(array $messages): void
     {
-        // INSERT INTO outbox (...) VALUES (...), (...), (...)  -- new rows only
+        // INSERT INTO outbox (...) VALUES (...), (...), (...)  -- new rows only;
+        // a unique violation becomes DuplicateMessageException
     }
 
     public function claimReady(
-        DateTimeImmutable $readyThreshold,
+        DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
@@ -230,9 +231,9 @@ final class DbStorage implements StorageInterface
         // Atomically: SELECT ids WHERE status = 'pending' [AND type IN (:types)]
         //     AND (attempts >= :maxAttempts
         //          OR last_attempt_at IS NULL
-        //          OR last_attempt_at <= :readyThreshold)
+        //          OR last_attempt_at <= :thresholdForItsAttemptCount)
         //   ORDER BY priority DESC, created_at LIMIT :limit
-        // then UPDATE outbox SET status = 'processing', claimed_by = :token
+        // then UPDATE outbox SET status = 'processing', claimed_by = :token, claimed_at = :now
         //   WHERE id IN (...) AND status = 'pending'
         // and return the rows read back by :token, each ->withClaimToken($token).
     }
@@ -280,8 +281,31 @@ do with it is mark it `Failed` — which `Processor` can only do to a message th
 storage handed it. Filter it out and nothing ever terminates it: it stays
 `Pending`, invisible to an alert watching `Failed`, forever.
 
-`$readyThreshold` comes from `RetryPolicy::readyThreshold($now)` — the delay is
-the core's business, and an implementation must not reconstruct it.
+`$readyThresholds` comes from `RetryPolicy::readyThresholds($now)`: for an
+attempt count, the latest `lastAttemptAt` that is ready at `$now`. The delay is
+the core's business, and an implementation must not reconstruct it. A message
+uses the threshold of the highest key at or below its attempt count; below the
+lowest key it uses the lowest; with an empty map nothing is held back.
+`RetryPolicy` waits the same delay after every attempt and gives a map of one
+entry, but a storage must read it as a map — that is what lets a growing delay
+arrive later without a new storage contract. In SQL it is one comparison per
+key:
+
+```sql
+OR (attempts <= 1 AND last_attempt_at <= :t1)
+OR (attempts  = 2 AND last_attempt_at <= :t2)
+OR (attempts >= 3 AND last_attempt_at <= :t3)
+```
+
+`$now` is the moment of the claim by the caller's clock. A storage that records
+when a claim was taken, for `findStaleClaims()`, records `$now`: the thresholds
+and the age of a claim are then measured by one clock, not by the worker's and
+the database's.
+
+`saveBatch()` records new messages only. An id the storage already holds, or
+one that occurs twice in the list, is a `DuplicateMessageException` and nothing
+of the list is recorded — on every backend alike, so a caller of
+`Outbox::recordMany()` can tell a repeated id from a failed database.
 `ProcessingResult::$skipped` counts messages a batch claimed and then found not
 ready; a storage that applies the threshold hands out none, so it reads `0`.
 
@@ -327,7 +351,7 @@ Two things follow for the application:
 
 `ManageableStorageInterface` extends `StorageInterface` with what a dashboard, a
 maintenance job and a console command need, and a worker does not.
-`InMemoryStorage` and `rasuvaeff/yii3-outbox-db` implement it.
+`InMemoryStorage`, `rasuvaeff/outbox-pdo` and `rasuvaeff/yii3-outbox-db` implement it.
 
 ```php
 use Rasuvaeff\Outbox\ManageableStorageInterface;
@@ -528,8 +552,8 @@ $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
 
 $policy->shouldRetry($message);           // bool — attempts remaining?
 $policy->isReadyForRetry($message, $now); // bool — delay elapsed?
-$policy->readyThreshold($now);            // DateTimeImmutable — the same question
-                                          // as a boundary a storage can filter on
+$policy->readyThresholds($now);           // [attempts => DateTimeImmutable] — the same
+                                          // question as boundaries a storage can filter on
 ```
 
 ### Using InMemoryStorage for tests
@@ -537,7 +561,7 @@ $policy->readyThreshold($now);            // DateTimeImmutable — the same ques
 ```php
 use Rasuvaeff\Outbox\InMemoryStorage;
 
-$storage = new InMemoryStorage($clock); // the clock stamps claims; optional
+$storage = new InMemoryStorage();
 $storage->save($message);
 
 $pending = $storage->findPending();
@@ -572,7 +596,7 @@ purges — and implements `ManageableStorageInterface`.
 |---|---|
 | `save(message)` | Records: inserts, or replaces the row with the same id and drops its claim. Must commit with the business write — see [The transactional guarantee](#the-transactional-guarantee). Not for workers |
 | `saveBatch(messages)` | Records several new messages in as few writes as the backend allows, under the `save()` contract. A duplicate id is the backend's error. Empty list is a no-op |
-| `claimReady(readyThreshold, maxAttempts, types = [], limit = 1000)` | **Atomically** moves up to `limit` `Pending` messages to `Processing` and returns them with a claim token, higher `priority` first, then oldest first. Takes a message when it has never been attempted, was last attempted at or before `readyThreshold`, or has already spent `maxAttempts` attempts. What `Processor` uses; safe for concurrent workers |
+| `claimReady(now, readyThresholds, maxAttempts, types = [], limit = 1000)` | **Atomically** moves up to `limit` `Pending` messages to `Processing` and returns them with a claim token, higher `priority` first, then oldest first. Takes a message when it has never been attempted, was last attempted at or before `readyThreshold`, or has already spent `maxAttempts` attempts. What `Processor` uses; safe for concurrent workers |
 | `release(message)` | Claimed → `Pending`, keeping the copy's attempts. Update-only, fenced by the claim token; `false` when the claim was lost |
 | `markPublished(message)` | Terminal success. Update-only, not fenced |
 | `markPublishedBatch(messages)` | `markPublished()` for every message, in as few writes as the backend allows. Empty list is a no-op |
@@ -604,7 +628,7 @@ Extends `StorageInterface` — see [Operating the outbox](#operating-the-outbox)
 | Property/Method | Description |
 |---|---|
 | `$pending`, `$processing`, `$published`, `$failed` | Counts; each non-negative |
-| `$oldestPendingCreatedAt` | `?DateTimeImmutable`; `null` when nothing is pending or the backend does not track it |
+| `$oldestPendingCreatedAt` | `?DateTimeImmutable`; `null` when nothing is pending |
 | `total()` | Sum of the four counts |
 | `countOf(status)` | The count for an `OutboxStatus` case |
 | `oldestPendingAgeSeconds(now)` | Seconds since the oldest pending message was created, never negative; `null` without a timestamp |
@@ -614,7 +638,7 @@ Extends `StorageInterface` — see [Operating the outbox](#operating-the-outbox)
 | Method | Description |
 |---|---|
 | `create(type, payload, aggregateId?, createdAt?, id?, priority = 0)` | Factory; `id` omitted → 32-char hex |
-| `getId()` | Message ID (32-char hex) |
+| `getId()` | Message ID: the one passed to `record()`, or 32 hex characters from the default generator |
 | `getType()` | Message type |
 | `getPayload()` | Raw payload string |
 | `getStatus()` | `OutboxStatus` enum |
@@ -652,7 +676,7 @@ Extends `StorageInterface` — see [Operating the outbox](#operating-the-outbox)
 | `__construct(maxAttempts, delaySeconds)` | Default: 3 attempts, 60s delay |
 | `shouldRetry(message)` | Checks attempt count |
 | `isReadyForRetry(message, now)` | Checks attempts + delay elapsed |
-| `readyThreshold(now)` | `now - delaySeconds`: the same check as a boundary a storage can filter on. Feeds `StorageInterface::claimReady()` |
+| `readyThresholds(now)` | `[1 => now - delaySeconds]`: the same check as boundaries per attempt count a storage can filter on. Feeds `StorageInterface::claimReady()` |
 
 ### Processor
 

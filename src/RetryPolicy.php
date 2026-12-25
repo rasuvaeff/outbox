@@ -45,20 +45,29 @@ final readonly class RetryPolicy
     }
 
     /**
-     * The instant a message must have been last attempted at or before to be
-     * ready for another attempt now.
+     * For an attempt count, the instant a message must have been last
+     * attempted at or before to be ready for another attempt now.
      *
      * `isReadyForRetry()` asks the question one message at a time; this asks it
-     * once, as a boundary a storage can push into its own query. The two are
+     * once, as boundaries a storage can push into its own query. The two are
      * the same inequality — `lastAttemptAt + delay <= now` rearranged — so a
-     * backend filtering on this threshold selects exactly the messages the
+     * backend filtering on these thresholds selects exactly the messages the
      * per-message check would have accepted.
+     *
+     * The threshold of the highest key applies to every larger attempt count
+     * as well. This policy waits the same delay after every attempt, so the map
+     * has one entry; a storage must still read it as a map, because that is
+     * what lets a policy with a growing delay come later without a new
+     * storage contract.
+     *
+     * @return array<int, DateTimeImmutable> attempt count => latest
+     *         `lastAttemptAt` that is ready at $now
      *
      * @see StorageInterface::claimReady()
      */
-    public function readyThreshold(DateTimeImmutable $now): DateTimeImmutable
+    public function readyThresholds(DateTimeImmutable $now): array
     {
-        return $now->modify('-' . $this->delaySeconds . ' seconds');
+        return [1 => $now->modify('-' . $this->delaySeconds . ' seconds')];
     }
 
     public function isReadyForRetry(OutboxMessage $message, DateTimeImmutable $now): bool

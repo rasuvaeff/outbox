@@ -13,7 +13,8 @@ composer require rasuvaeff/outbox
   The core opens no transaction and cannot enforce this. Without it the pattern
   gives no guarantee: a lost message or an event that never happened.
 - Core has no DB dependency. Implement `StorageInterface` for persistence.
-- DB storage lives in `rasuvaeff/yii3-outbox-db`.
+- DB storages are separate packages: `rasuvaeff/outbox-pdo` (plain PDO) and `rasuvaeff/yii3-outbox-db` (Yii DB). `rasuvaeff/outbox-testing` checks a storage against the contract.
+- `saveBatch()` / `Outbox::recordMany()` record new messages only: an id already stored, or twice in the list, throws `DuplicateMessageException` and nothing of the list is recorded.
 - `OutboxMessage` is immutable. Use `withStatus()` and `withAttempt(DateTimeImmutable)`.
 - `Processor::process()` fetches messages via `claimReady()` (safe for concurrent workers) and increments attempts before calling publisher.
 - `priority` (default 0, kept by every `with*()`): a storage hands out higher priorities first, then oldest first; strict, no aging — give it only to low-volume types that never fill a claim, or everything below starves. `yii3-outbox-db` 2.6+ stores and orders it.
@@ -151,11 +152,16 @@ interface StorageInterface
     //   attempts >= $maxAttempts            <- mandatory: nothing else can ever
     //                                          terminate an exhausted message
     //   lastAttemptAt IS NULL
-    //   lastAttemptAt <= $readyThreshold    (from RetryPolicy::readyThreshold($now);
-    //                                        do not rebuild the delay in the backend)
+    //   lastAttemptAt <= the threshold for its attempt count
+    //     ($readyThresholds: attempts => DateTimeImmutable, from
+    //      RetryPolicy::readyThresholds($now); highest key <= attempts wins,
+    //      below the lowest key the lowest applies, empty map holds nothing
+    //      back; do not rebuild the delay in the backend)
+    // $now is the moment of the claim: record it as the claim time.
     // Every claimed message must end in markPublished(), markFailed() or release().
     public function claimReady(
-        DateTimeImmutable $readyThreshold,
+        DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
@@ -182,7 +188,7 @@ interface StorageInterface
 
 ### ManageableStorageInterface / OutboxStats
 
-The operator's side. Implemented by `InMemoryStorage` and `rasuvaeff/yii3-outbox-db`.
+The operator's side. Implemented by `InMemoryStorage`, `rasuvaeff/outbox-pdo` and `rasuvaeff/yii3-outbox-db`.
 
 ```php
 interface ManageableStorageInterface extends StorageInterface
@@ -246,7 +252,7 @@ use Rasuvaeff\Outbox\RetryPolicy;
 $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
 $policy->shouldRetry($message);             // bool — attempts < maxAttempts?
 $policy->isReadyForRetry($message, $now);   // bool — delay elapsed?
-$policy->readyThreshold($now);              // DateTimeImmutable — now minus delaySeconds;
+$policy->readyThresholds($now);             // [1 => now minus delaySeconds];
                                            // feeds StorageInterface::claimReady()
 ```
 

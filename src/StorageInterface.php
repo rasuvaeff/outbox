@@ -70,10 +70,13 @@ interface StorageInterface
      * {@see save()}: through the application's connection, inside the caller's
      * transaction. A backend writes them in as few statements as it can.
      *
-     * New messages only: an id the storage already holds is the backend's
-     * error to raise, not a replacement. An empty list is a no-op.
+     * New messages only: an id the storage already holds, or one that occurs
+     * twice in the list, is a {@see DuplicateMessageException} and nothing of
+     * the list is recorded — never a replacement. An empty list is a no-op.
      *
      * @param list<OutboxMessage> $messages
+     *
+     * @throws DuplicateMessageException
      */
     public function saveBatch(array $messages): void;
 
@@ -95,7 +98,7 @@ interface StorageInterface
      * A message qualifies when any of the following holds:
      *
      * - it has never been attempted (`getLastAttemptAt() === null`);
-     * - it was last attempted at or before $readyThreshold;
+     * - it was last attempted at or before the threshold for its attempt count;
      * - it has already spent $maxAttempts attempts.
      *
      * The last clause is not an optimisation and must not be dropped. A message
@@ -104,9 +107,19 @@ interface StorageInterface
      * given. Filter it out and nothing ever terminates it: it stays `Pending`,
      * invisible to an alert watching `Failed`, forever.
      *
-     * $readyThreshold comes from {@see RetryPolicy::readyThreshold()}. An
-     * implementation must not derive it from the policy itself; the delay is
-     * the core's business, not the backend's.
+     * $readyThresholds comes from {@see RetryPolicy::readyThresholds()}: for an
+     * attempt count, the latest `lastAttemptAt` that is ready at $now. An
+     * implementation must not derive the delays itself; they are the core's
+     * business, not the backend's. The threshold of the highest key applies to
+     * every larger attempt count as well, so a delay that has stopped growing
+     * is listed once; the threshold of the lowest key applies to every smaller
+     * attempt count. With an empty map no attempted message has a delay to
+     * wait out, and all of them qualify.
+     *
+     * $now is the moment of this call as the caller's clock shows it. A
+     * storage that records when a claim was taken — for
+     * {@see ManageableStorageInterface::findStaleClaims()} — records $now, so
+     * the claim and the thresholds are measured by one clock.
      *
      * Order: higher {@see OutboxMessage::getPriority()} first, then oldest
      * `createdAt` first — a backend must hand out every eligible message of a
@@ -115,12 +128,15 @@ interface StorageInterface
      * The caller must settle every returned message with {@see markPublished()},
      * {@see markFailed()} or {@see release()} — never leave one in `Processing`.
      *
+     * @param array<int, DateTimeImmutable> $readyThresholds attempt count => the
+     *        latest `lastAttemptAt` that is ready at $now
      * @param list<string> $types restrict to these message types; empty = all types
      *
      * @return list<OutboxMessage>
      */
     public function claimReady(
-        DateTimeImmutable $readyThreshold,
+        DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,

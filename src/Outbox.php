@@ -15,8 +15,8 @@ final readonly class Outbox
     private MessageIdGeneratorInterface $idGenerator;
 
     /**
-     * @param ?MessageIdGeneratorInterface $idGenerator null keeps the historical
-     *                                                  format ({@see RandomHexIdGenerator})
+     * @param ?MessageIdGeneratorInterface $idGenerator null uses
+     *                                                  {@see RandomHexIdGenerator}
      */
     public function __construct(
         private StorageInterface $storage,

@@ -672,7 +672,7 @@ final class ProcessorTest
 
         $result = $processor->process();
 
-        verify(fn() => $storage->claimReady(Arg::any(), Arg::any(), Arg::any(), Arg::any()), times: 1);
+        verify(fn() => $storage->claimReady(Arg::any(), Arg::any(), Arg::any(), Arg::any(), Arg::any()), times: 1);
         verify(fn() => $storage->release(Arg::any()), never: true);
         Assert::same($result->skipped, 0);
         Assert::same($result->published, 0);
@@ -1036,7 +1036,7 @@ final class ProcessorTest
 
         $result = $processor->process();
 
-        verify(fn() => $storage->claimReady(Arg::any(), 3, [], 100), times: 1);
+        verify(fn() => $storage->claimReady(Arg::any(), Arg::any(), 3, [], 100), times: 1);
         Assert::same($result->published, 2);
         Assert::same($this->publishedIds(), ['a', 'b']);
     }
@@ -1054,7 +1054,7 @@ final class ProcessorTest
         );
 
         Assert::same($processor->process()->published, 1);
-        verify(fn() => $storage->claimReady(Arg::any(), 3, [], 100), times: 1);
+        verify(fn() => $storage->claimReady(Arg::any(), Arg::any(), 3, [], 100), times: 1);
     }
 
     /**
@@ -1079,7 +1079,7 @@ final class ProcessorTest
 
         Assert::same([$result->published, $result->failed, $result->total()], [0, 0, 0]);
         Assert::same($this->publishedIds(), []);
-        Assert::same(Understudy::calls(fn() => $storage->claimReady(Arg::any(), Arg::any(), Arg::any(), Arg::any())), []);
+        Assert::same(Understudy::calls(fn() => $storage->claimReady(Arg::any(), Arg::any(), Arg::any(), Arg::any(), Arg::any())), []);
         Assert::same($inner->getById('a')?->getStatus(), OutboxStatus::Pending);
         Assert::same($inner->getById('b')?->getStatus(), OutboxStatus::Pending);
     }
@@ -1100,7 +1100,7 @@ final class ProcessorTest
 
         $result = $processor->process();
 
-        verify(fn() => $storage->claimReady(Arg::any(), 3, ['order.created'], 7), times: 1);
+        verify(fn() => $storage->claimReady(Arg::any(), Arg::any(), 3, ['order.created'], 7), times: 1);
         Assert::same($result->published, 1);
         Assert::same($this->publishedIds(), ['a']);
         Assert::same($inner->getById('b')?->getStatus(), OutboxStatus::Pending);
@@ -1259,7 +1259,7 @@ final class ProcessorTest
         when(fn() => $this->publisher->publish(Arg::any()))->answers(
             static function (Invocation $call) use ($storage, $then): void {
                 $storage->releaseStaleClaims(new DateTimeImmutable('@4102444800'));
-                $storage->claimReady(readyThreshold: new DateTimeImmutable('@4102444800'), maxAttempts: 1000);
+                $storage->claimReady(now: new DateTimeImmutable(), readyThresholds: [], maxAttempts: 1000);
 
                 if ($then instanceof PublishException) {
                     throw $then->isTerminal()

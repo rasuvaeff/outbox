@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Rasuvaeff\Outbox;
 
 /**
- * Default generator: 32 hex characters over 128 random bits — the format
- * outbox messages have always used, so it stays the default and nothing
- * changes for existing installations.
+ * Default generator: 32 hex characters over 128 random bits. It stays the
+ * default: changing it would change the id scheme of every installation that
+ * never bound a generator.
  *
  * @api
  */

@@ -41,7 +41,7 @@ $clock = new class implements ClockInterface {
     public function now(): DateTimeImmutable { return new DateTimeImmutable(); }
 };
 
-$storage = new InMemoryStorage(); // для реальной базы — rasuvaeff/yii3-outbox-db
+$storage = new InMemoryStorage(); // для реальной базы — rasuvaeff/outbox-pdo или rasuvaeff/yii3-outbox-db
 $outbox = new Outbox(storage: $storage, clock: $clock);
 
 $message = $outbox->record(
@@ -60,8 +60,8 @@ $message = $outbox->record(
 
 1. Вызывать `record()` внутри той же транзакции БД, что и бизнес-запись.
 2. Использовать хранилище, пишущее через то же соединение, что и бизнес-таблицы
-   — `rasuvaeff/yii3-outbox-db` принимает `ConnectionInterface` именно ради
-   этого.
+   — `rasuvaeff/outbox-pdo` принимает `\PDO` приложения, а
+   `rasuvaeff/yii3-outbox-db` — `ConnectionInterface` именно ради этого.
 
 ```php
 $db->transaction(static function () use ($orders, $outbox, $order, $json): void {
@@ -83,9 +83,8 @@ $db->transaction(static function () use ($orders, $outbox, $order, $json): void 
 
 ### Идентификаторы сообщений
 
-Id сообщения — это первичный ключ таблицы outbox, а при экспорте сообщений в
-ClickHouse ещё и ключ дедупликации в `ReplacingMergeTree`. Управлять им можно
-двумя способами.
+Id сообщения — это первичный ключ таблицы outbox и то, по чему потребитель
+отсекает повторы. Управлять им можно двумя способами.
 
 **Передать id доменного события** — правильный выбор всегда, когда сообщение
 отражает событие, у которого идентификатор уже есть. Повторная публикация того
@@ -102,8 +101,7 @@ $outbox->record(
 ```
 
 **Забиндить генератор** — для сообщений, у которых доменного id нет.
-`RandomHexIdGenerator` по умолчанию сохраняет исторический формат (32
-случайных hex-символа); упорядоченный по времени id заставляет вставки идти в
+`RandomHexIdGenerator` по умолчанию даёт 32 случайных hex-символа; упорядоченный по времени id заставляет вставки идти в
 конец, а не разбрасываться по страницам InnoDB, и даёт стабильный порядок
 выборки пачек:
 
@@ -132,8 +130,8 @@ $outbox = new Outbox(storage: $storage, clock: $clock, idGenerator: new Uuid7IdG
 ```
 
 Пакет не поставляет реализацию UUID и не зависит ни от одной UUID-библиотеки:
-`id` в `rasuvaeff/yii3-outbox-db` — `VARCHAR(255)`, поэтому влезает любой
-формат, а выбор остаётся за вами.
+готовые хранилища вмещают id до 255 байт, поэтому подходит любой формат, а
+выбор остаётся за вами.
 
 ### Запись нескольких сообщений сразу
 
@@ -181,8 +179,8 @@ outbox без приоритетов работает ровно как рань
 `SMALLINT` в любой SQL-БД); вне его draft и сообщение бросают
 `InvalidArgumentException`. `Serializer` переносит поле; JSON без него
 десериализуется с приоритетом 0.
-`InMemoryStorage` сортирует так; `rasuvaeff/yii3-outbox-db` 2.6+ хранит
-колонку и сортирует claim.
+`InMemoryStorage`, `rasuvaeff/outbox-pdo` и `rasuvaeff/yii3-outbox-db` хранят
+приоритет и сортируют по нему захват.
 
 ### Реализация хранилища
 
@@ -220,11 +218,13 @@ final class DbStorage implements StorageInterface
 
     public function saveBatch(array $messages): void
     {
-        // INSERT INTO outbox (...) VALUES (...), (...), (...)  -- new rows only
+        // INSERT INTO outbox (...) VALUES (...), (...), (...)  -- new rows only;
+        // a unique violation becomes DuplicateMessageException
     }
 
     public function claimReady(
-        DateTimeImmutable $readyThreshold,
+        DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
@@ -232,9 +232,9 @@ final class DbStorage implements StorageInterface
         // Atomically: SELECT ids WHERE status = 'pending' [AND type IN (:types)]
         //     AND (attempts >= :maxAttempts
         //          OR last_attempt_at IS NULL
-        //          OR last_attempt_at <= :readyThreshold)
+        //          OR last_attempt_at <= :thresholdForItsAttemptCount)
         //   ORDER BY priority DESC, created_at LIMIT :limit
-        // then UPDATE outbox SET status = 'processing', claimed_by = :token
+        // then UPDATE outbox SET status = 'processing', claimed_by = :token, claimed_at = :now
         //   WHERE id IN (...) AND status = 'pending'
         // and return the rows read back by :token, each ->withClaimToken($token).
     }
@@ -282,8 +282,30 @@ final class DbStorage implements StorageInterface
 хранилище. Отфильтруйте его, и его уже ничто не завершит: оно останется
 `Pending` навсегда, невидимое для алерта на `Failed`.
 
-`$readyThreshold` приходит из `RetryPolicy::readyThreshold($now)`: задержка —
-дело ядра, реализация не должна вычислять её сама.
+`$readyThresholds` приходит из `RetryPolicy::readyThresholds($now)`: для числа
+попыток это самый поздний `lastAttemptAt`, при котором сообщение готово в момент
+`$now`. Задержка — дело ядра, реализация не должна вычислять её сама. Сообщение
+берёт порог старшего ключа, не превышающего его число попыток; ниже младшего
+ключа — порог младшего; при пустой карте ничего не придерживается.
+`RetryPolicy` ждёт одну и ту же задержку после каждой попытки и отдаёт карту из
+одной записи, но хранилище обязано читать её как карту: это позволит позже
+добавить растущую задержку без нового контракта хранилища. В SQL это одно
+сравнение на ключ:
+
+```sql
+OR (attempts <= 1 AND last_attempt_at <= :t1)
+OR (attempts  = 2 AND last_attempt_at <= :t2)
+OR (attempts >= 3 AND last_attempt_at <= :t3)
+```
+
+`$now` — момент захвата по часам вызывающего. Хранилище, которое записывает
+время захвата для `findStaleClaims()`, записывает `$now`: тогда пороги и возраст
+захвата измеряются одними часами, а не часами воркера и базы.
+
+`saveBatch()` записывает только новые сообщения. Id, который в хранилище уже
+есть или встречается в списке дважды, — это `DuplicateMessageException`, и из
+списка не записывается ничего. Так на каждом бэкенде, поэтому вызывающий
+`Outbox::recordMany()` отличит повторный id от отказа базы.
 `ProcessingResult::$skipped` считает сообщения, которые батч захватил и нашёл
 неготовыми; хранилище, применяющее порог, таких не выдаёт, и счётчик равен `0`.
 
@@ -329,7 +351,7 @@ final class DbStorage implements StorageInterface
 
 `ManageableStorageInterface` расширяет `StorageInterface` тем, что нужно
 дашборду, служебной задаче и консольной команде, но не воркеру. Его реализуют
-`InMemoryStorage` и `rasuvaeff/yii3-outbox-db`.
+`InMemoryStorage`, `rasuvaeff/outbox-pdo` и `rasuvaeff/yii3-outbox-db`.
 
 ```php
 use Rasuvaeff\Outbox\ManageableStorageInterface;
@@ -529,8 +551,8 @@ $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
 
 $policy->shouldRetry($message);           // bool — attempts remaining?
 $policy->isReadyForRetry($message, $now); // bool — delay elapsed?
-$policy->readyThreshold($now);            // DateTimeImmutable — тот же вопрос
-                                          // как граница для фильтра в хранилище
+$policy->readyThresholds($now);           // [attempts => DateTimeImmutable] — тот же
+                                          // вопрос в виде границ для фильтра хранилища
 ```
 
 ### Использование InMemoryStorage в тестах
@@ -538,7 +560,7 @@ $policy->readyThreshold($now);            // DateTimeImmutable — тот же �
 ```php
 use Rasuvaeff\Outbox\InMemoryStorage;
 
-$storage = new InMemoryStorage($clock); // часы ставят время захвата; необязательны
+$storage = new InMemoryStorage();
 $storage->save($message);
 
 $pending = $storage->findPending();
@@ -574,7 +596,7 @@ $storage->clear();
 |---|---|
 | `save(message)` | Записывает: вставляет или заменяет строку с тем же id и сбрасывает её захват. Обязан коммититься вместе с бизнес-записью — см. [Транзакционная гарантия](#транзакционная-гарантия). Не для воркеров |
 | `saveBatch(messages)` | Записывает несколько новых сообщений за минимум записей по контракту `save()`. Повтор id — ошибка бэкенда. Пустой список — no-op |
-| `claimReady(readyThreshold, maxAttempts, types = [], limit = 1000)` | **Атомарно** переводит до `limit` сообщений из `Pending` в `Processing` и возвращает их с токеном захвата: сначала больший `priority`, затем более старые. Берёт сообщение, если попыток не было, последняя была не позже `readyThreshold` или уже потрачено `maxAttempts` попыток. Его использует `Processor`; безопасен для параллельных воркеров |
+| `claimReady(now, readyThresholds, maxAttempts, types = [], limit = 1000)` | **Атомарно** переводит до `limit` сообщений из `Pending` в `Processing` и возвращает их с токеном захвата: сначала больший `priority`, затем более старые. Берёт сообщение, если попыток не было, последняя была не позже `readyThreshold` или уже потрачено `maxAttempts` попыток. Его использует `Processor`; безопасен для параллельных воркеров |
 | `release(message)` | Захваченное → `Pending` с попытками из переданной копии. Только обновление, с проверкой токена; `false`, если захват потерян |
 | `markPublished(message)` | Окончательный успех. Только обновление, без проверки токена |
 | `markPublishedBatch(messages)` | `markPublished()` для каждого сообщения за минимум записей. Пустой список — no-op |
@@ -606,7 +628,7 @@ $storage->clear();
 | Свойство/Метод | Описание |
 |---|---|
 | `$pending`, `$processing`, `$published`, `$failed` | Счётчики; каждый неотрицательный |
-| `$oldestPendingCreatedAt` | `?DateTimeImmutable`; `null`, когда ничего не ожидает или бэкенд это не отслеживает |
+| `$oldestPendingCreatedAt` | `?DateTimeImmutable`; `null`, когда ничего не ожидает |
 | `total()` | Сумма четырёх счётчиков |
 | `countOf(status)` | Счётчик для case `OutboxStatus` |
 | `oldestPendingAgeSeconds(now)` | Секунды с создания самого старого ожидающего сообщения, никогда не отрицательно; `null` без timestamp |
@@ -616,7 +638,7 @@ $storage->clear();
 | Метод | Описание |
 |---|---|
 | `create(type, payload, aggregateId?, createdAt?, id?, priority = 0)` | Фабрика с авто-генерируемым ID |
-| `getId()` | ID сообщения (32-символьный hex) |
+| `getId()` | ID сообщения: переданный в `record()` или 32 hex-символа от генератора по умолчанию |
 | `getType()` | Тип сообщения |
 | `getPayload()` | Сырая строка payload |
 | `getStatus()` | Enum `OutboxStatus` |
@@ -654,7 +676,7 @@ $storage->clear();
 | `__construct(maxAttempts, delaySeconds)` | По умолчанию: 3 попытки, задержка 60 с |
 | `shouldRetry(message)` | Проверяет количество попыток |
 | `isReadyForRetry(message, now)` | Проверяет попытки + истечение задержки |
-| `readyThreshold(now)` | `now - delaySeconds`: та же проверка в виде границы, по которой может фильтровать хранилище. Питает `StorageInterface::claimReady()` |
+| `readyThresholds(now)` | `[1 => now - delaySeconds]`: та же проверка в виде границ по числу попыток, по которым может фильтровать хранилище. Питает `StorageInterface::claimReady()` |
 
 ### Processor
 

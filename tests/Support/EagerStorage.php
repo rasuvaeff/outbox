@@ -39,9 +39,10 @@ final readonly class EagerStorage implements StorageInterface
     }
 
     #[\Override]
-    public function claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000): array
+    public function claimReady(DateTimeImmutable $now, array $readyThresholds, int $maxAttempts, array $types = [], int $limit = 1000): array
     {
-        return $this->inner->claimReady(new DateTimeImmutable('@4102444800'), $maxAttempts, $types, $limit);
+        // no thresholds: nothing is held back for its delay
+        return $this->inner->claimReady($now, [], $maxAttempts, $types, $limit);
     }
 
     #[\Override]

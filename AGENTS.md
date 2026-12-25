@@ -23,12 +23,14 @@ Public API:
   `deleteByAggregate`
 - `PublisherInterface` — publishing contract
 - `PublishException` — thrown on publish failure
-- `RetryPolicy` — configurable max attempts and delay, plus `readyThreshold()`
+- `RetryPolicy` — configurable max attempts and delay, plus `readyThresholds()`
+- `DuplicateMessageException` — `saveBatch()` met an id that is already taken
 - `Processor` — fetches pending messages and publishes them, returns `ProcessingResult`
 - `ProcessingResult` — published/failed/skipped counters
 - `InMemoryStorage` — test implementation of `ManageableStorageInterface`
 
-DB storage is a separate package: `rasuvaeff/yii3-outbox-db`.
+DB storages are separate packages: `rasuvaeff/outbox-pdo` (plain PDO) and
+`rasuvaeff/yii3-outbox-db` (Yii DB).
 
 ## Golden rules
 
@@ -122,14 +124,24 @@ make release-check
   message the storage handed it. Drop the `attempts >= maxAttempts` disjunct
   and those rows stay `Pending` forever with no alert on `Failed` firing —
   the same trap the yii3-outbox 1.4.0 claim → skip → save fix closed, one layer down.
-  `RetryPolicy::readyThreshold()` is the single source of the boundary; a
-  backend must never rebuild it from `delaySeconds`.
-- **The pushdown assumes a fixed delay.** `readyThreshold()` collapses the
-  whole policy into one instant, which only works because the delay does not
-  depend on the attempt count. If `RetryPolicy` ever grows exponential backoff,
-  one threshold cannot express the predicate: either the backend computes the
-  delay per row from `attempts`, or `claimReady()` needs another signature. Do not add a growing delay without
-  deciding which (`rasuvaeff/webhooks` passes a map of thresholds).
+  `RetryPolicy::readyThresholds()` is the single source of the boundaries; a
+  backend must never rebuild them from `delaySeconds`.
+- **`claimReady()` takes a map of thresholds and the caller's `$now`** (1.0).
+  `readyThresholds` is attempt count => the latest `lastAttemptAt` that is
+  ready: the highest key at or below a message's count applies, the lowest key
+  covers smaller counts, an empty map holds nothing back. `RetryPolicy` has one
+  delay and returns one entry, but the contract is the map: a growing delay
+  can then be added to the policy without touching `StorageInterface` — which
+  a single threshold could not express, and which would have cost a major of
+  the core and of every backend. A backend that reads only the first entry
+  passes with today's policy and breaks with tomorrow's; `outbox-testing`
+  feeds a multi-entry map for that reason. `$now` is what a storage records as
+  the claim time, so `InMemoryStorage` has no clock of its own any more.
+- **`saveBatch()` never replaces.** An id already stored, or twice in the
+  list, is a `DuplicateMessageException` and nothing of the list is recorded.
+  `InMemoryStorage` used to loop over `save()` and replace silently, while a
+  database backend failed with a driver error: a test green on the reference
+  storage was red in production.
 - **`ProcessingResult::$skipped` is `0` against a correct storage.** It counts
   messages the batch claimed and then found not ready, and `claimReady()` hands
   out none. The check in the loop stays — time moves between the storage's

@@ -6,10 +6,9 @@ namespace Rasuvaeff\Outbox;
 
 /**
  * Produces the identifier of an outbox message — the primary key of the
- * outbox table and, when messages are exported to ClickHouse, the
- * deduplication key of the ReplacingMergeTree.
+ * outbox table and what a consumer downstream deduplicates on.
  *
- * The shipped {@see RandomHexIdGenerator} keeps the historical format;
+ * The shipped {@see RandomHexIdGenerator} gives random hex;
  * a monotonic generator (UUIDv7, ULID) makes inserts append instead of
  * scattering across pages and lets batches be fetched in a stable order.
  *
