@@ -17,11 +17,18 @@ use Psr\Log\NullLogger;
 final readonly class Processor
 {
     /**
-     * @param list<string> $types the message types this processor claims;
-     *                            empty = every type in the storage. Several
-     *                            consumers sharing one storage each name their
-     *                            own types, or one of them acknowledges what
-     *                            another was supposed to deliver
+     * @param list<string>|null $types the message types this processor claims;
+     *                                 null = every type in the storage. Several
+     *                                 consumers sharing one storage each name
+     *                                 their own types, or one of them
+     *                                 acknowledges what another was supposed to
+     *                                 deliver. An empty list is a scope with
+     *                                 nothing in it: the processor claims
+     *                                 nothing. A list computed at runtime — the
+     *                                 types that have a subscriber — may well
+     *                                 come out empty, and reading that as
+     *                                 "every type" would hand this processor
+     *                                 exactly the messages it has no use for
      */
     public function __construct(
         private StorageInterface $storage,
@@ -30,13 +37,13 @@ final readonly class Processor
         private ClockInterface $clock,
         private int $batchSize = 100,
         private LoggerInterface $logger = new NullLogger(),
-        private array $types = [],
+        private ?array $types = null,
     ) {
         if ($batchSize < 1) {
             throw new InvalidArgumentException('Batch size must be at least 1');
         }
 
-        foreach ($types as $type) {
+        foreach ($types ?? [] as $type) {
             if ($type === '') {
                 throw new InvalidArgumentException('Message type must not be empty');
             }
@@ -204,10 +211,16 @@ final readonly class Processor
      */
     private function claimBatch(DateTimeImmutable $now): array
     {
+        // the storage reads an empty list as "all types"; here it is a scope
+        // that holds none
+        if ($this->types === []) {
+            return [];
+        }
+
         return $this->storage->claimReady(
             readyThreshold: $this->retryPolicy->readyThreshold($now),
             maxAttempts: $this->retryPolicy->getMaxAttempts(),
-            types: $this->types,
+            types: $this->types ?? [],
             limit: $this->batchSize,
         );
     }

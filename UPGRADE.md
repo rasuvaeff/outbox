@@ -1,5 +1,19 @@
 # Upgrade guide
 
+## Unreleased: an empty `types` list of `Processor` claims nothing
+
+`Processor`'s `types` argument is now `?array`, `null` by default. `null` means
+every type, as the empty list used to; an empty list now means none.
+
+- You never pass `types`, or pass a non-empty list: nothing to do.
+- You pass `types: []` to mean "everything": drop the argument or pass `null`.
+- You pass a computed list: an empty result now makes `process()` claim
+  nothing instead of everything. That is almost certainly what the code meant.
+
+The storage methods (`claimReady()`, `findPending()`, `findFailed()`,
+`deleteByAggregate()`) and `Outbox::requeueFailed()` are unchanged: there an
+empty list still means all types.
+
 ## From `rasuvaeff/yii3-outbox` 1.8.3 to `rasuvaeff/outbox`
 
 The package was renamed; the code is the same.

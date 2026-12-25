@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+See UPGRADE.md.
+
+- **Breaking: `Processor(types: [])` claims nothing.** The argument is now `?array` with `null` as the default: `null` is every type, an empty list is a scope with nothing in it. An empty list used to mean every type, so a scope computed at runtime — the types that have a subscriber — turned into "claim the whole outbox" the moment it came out empty, and a publisher with nothing to do for those messages acknowledged them. Code that never passes `types`, or passes a non-empty list, is unaffected. The storage methods and `Outbox::requeueFailed()` keep reading an empty list as all types.
+
 ## 0.1.0 — 2026-12-24
 
 - First release under the new name. This is `rasuvaeff/yii3-outbox` 1.8.3 moved to `rasuvaeff/outbox`: the package never depended on Yii, and the name now says so. The namespace is `Rasuvaeff\Outbox` (was `Rasuvaeff\Yii3Outbox`); classes, behaviour, statuses and the `Serializer` format are unchanged. There are no class aliases, and the package declares a `conflict` with `rasuvaeff/yii3-outbox`, so the two cannot be installed side by side. See `UPGRADE.md`. The history up to 1.8.3 stays in the [yii3-outbox changelog](https://github.com/rasuvaeff/yii3-outbox/blob/master/CHANGELOG.md).

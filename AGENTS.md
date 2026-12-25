@@ -158,6 +158,13 @@ make release-check
   (e.g. a generic `Processor` and a ClickHouse exporter) can share one outbox.
   Since `claimReady()` hands a message to exactly one caller, their type sets must not
   overlap, or an overlapping message reaches only the first claimer.
+- **In the storage an empty `$types` is "all"; in `Processor` it is "none".**
+  `Processor(types: null)` (the default) is every type, `types: []` claims
+  nothing and does not call the storage at all. The asymmetry is deliberate: a
+  processor's scope is often computed (the types that have a subscriber), and
+  an empty result read as "all" made it claim the whole outbox for a publisher
+  that then acknowledged messages it had nothing to do with. Do not "unify"
+  the two readings in either direction.
 - `InMemoryStorage` does not persist between requests — test use only. It
   implements `Countable` and `IteratorAggregate` alongside
   `ManageableStorageInterface`, and it is the reference for the contract:

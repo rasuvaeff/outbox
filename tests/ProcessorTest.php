@@ -1041,6 +1041,49 @@ final class ProcessorTest
         Assert::same($this->publishedIds(), ['a', 'b']);
     }
 
+    public function anExplicitNullScopeIsEveryType(): void
+    {
+        [$storage, $inner] = $this->spiedStorage();
+        $this->saveTyped('a', 'order.created', $inner);
+        $processor = new Processor(
+            storage: $storage,
+            publisher: $this->publisher,
+            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
+            clock: $this->clock,
+            types: null,
+        );
+
+        Assert::same($processor->process()->published, 1);
+        verify(fn() => $storage->claimReady(Arg::any(), 3, [], 100), times: 1);
+    }
+
+    /**
+     * A scope computed at runtime — the types that have a subscriber — can
+     * come out empty. That is "nothing is mine", not "everything is": the
+     * storage is not even asked, because it reads an empty list as all types.
+     */
+    public function anEmptyScopeClaimsNothing(): void
+    {
+        [$storage, $inner] = $this->spiedStorage();
+        $this->saveTyped('a', 'order.created', $inner);
+        $this->saveTyped('b', 'ab.exposure', $inner);
+        $processor = new Processor(
+            storage: $storage,
+            publisher: $this->publisher,
+            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
+            clock: $this->clock,
+            types: [],
+        );
+
+        $result = $processor->process();
+
+        Assert::same([$result->published, $result->failed, $result->total()], [0, 0, 0]);
+        Assert::same($this->publishedIds(), []);
+        Assert::same(Understudy::calls(fn() => $storage->claimReady(Arg::any(), Arg::any(), Arg::any(), Arg::any())), []);
+        Assert::same($inner->getById('a')?->getStatus(), OutboxStatus::Pending);
+        Assert::same($inner->getById('b')?->getStatus(), OutboxStatus::Pending);
+    }
+
     public function aScopedProcessorClaimsOnlyItsTypes(): void
     {
         [$storage, $inner] = $this->spiedStorage();

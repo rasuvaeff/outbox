@@ -462,8 +462,14 @@ $broker = new Processor(
 ```
 
 The scope is forwarded to `claimReady()`, so a scoped processor
-never even sees a foreign message. An empty scope (the default) keeps claiming
-everything — right for the common case of one storage, one consumer.
+never even sees a foreign message. Without a scope (`types: null`, the
+default) the processor claims everything — right for the common case of one
+storage, one consumer.
+
+An empty list is a scope with nothing in it: `types: []` claims nothing. That
+matters when the list is computed — the types that currently have a
+subscriber, say: when it comes out empty, the processor must not fall back to
+claiming every type, which are exactly the messages it has no use for.
 
 ### Retry behaviour
 
@@ -652,7 +658,7 @@ Extends `StorageInterface` — see [Operating the outbox](#operating-the-outbox)
 
 | Method | Description |
 |---|---|
-| `__construct(storage, publisher, retryPolicy, clock, batchSize, logger, types)` | Default batch: 100. `types` (`list<string>`, default `[]` = every type) scopes what this processor claims — see [Sharing a storage between consumers](#sharing-a-storage-between-consumers) |
+| `__construct(storage, publisher, retryPolicy, clock, batchSize, logger, types)` | Default batch: 100. `types` (`?list<string>`, default `null` = every type; `[]` = none) scopes what this processor claims — see [Sharing a storage between consumers](#sharing-a-storage-between-consumers) |
 | `process()` | Returns `ProcessingResult` |
 
 ### PublishException
