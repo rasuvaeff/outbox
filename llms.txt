@@ -205,7 +205,8 @@ interface ManageableStorageInterface extends StorageInterface
     // Processing messages claimed before the threshold (or with no claim time on record).
     public function findStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000): array;
 
-    // Puts them back to Pending without spending an attempt; returns how many.
+    // Puts them back to Pending without spending an attempt; returns how many. RetryPolicy does not cap
+    // this: a message that kills its worker comes back until it is passed to markFailed().
     public function releaseStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000): int;
 
     public function deleteByStatus(OutboxStatus $status, ?DateTimeImmutable $olderThan = null): int;

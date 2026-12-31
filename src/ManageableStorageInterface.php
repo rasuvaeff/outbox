@@ -65,6 +65,10 @@ interface ManageableStorageInterface extends StorageInterface
      * {@see StorageInterface::markFailed()} are then refused by the claim
      * token; its `markPublished()` still lands, which is the point.
      *
+     * Because no attempt is spent, {@see RetryPolicy} does not cap these
+     * returns: a message that kills its worker every time comes back for ever
+     * until somebody passes it to {@see StorageInterface::markFailed()}.
+     *
      * @return int<0, max>
      */
     public function releaseStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000): int;

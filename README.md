@@ -385,6 +385,12 @@ $moved = $outbox->requeueFailed(types: ['order.created'], limit: 500);
   threshold, `releaseStaleClaims()` puts them back to `Pending` without spending
   an attempt. Run it on a schedule, with a threshold well above the longest
   delivery — a claim released too early means a second delivery.
+- **A message that kills its worker.** Releasing a claim spends no attempt, so
+  the retry policy does not stop a message that brings its worker down every
+  time. It comes back for ever, together with the messages claimed in the same
+  batch, and its id keeps turning up in `findStaleClaims()`. Fail it by hand:
+  read it with `getById($id)` and pass the copy to `markFailed()`, then release
+  the rest. A smaller batch holds up fewer neighbours.
 - **Requeue.** A message reaches `Failed` when its attempts run out or a
   publisher declares the failure terminal. `requeue()` only moves a message the
   storage *currently* holds as `Failed` — one a worker or another operator got
