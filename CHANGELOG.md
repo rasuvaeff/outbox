@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Tests:** the simulation sees a `Published` message moved back within the step that published it, and runs up to 120 steps instead of 40. No defect found in the package.
+
 ## 1.0.0 — 2026-12-25
 
 The public API is frozen from here on. See UPGRADE.md.

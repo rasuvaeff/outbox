@@ -44,6 +44,6 @@ final class ProcessorSimulationTest
     /** @return array<string, ArbitraryInterface> */
     public static function everyRecordedMessageSettlesWhateverFailsOnceGenerators(): array
     {
-        return ['sequence' => Gen::rules(OutboxClusterMachine::class, minLength: 0, maxLength: 40)];
+        return ['sequence' => Gen::rules(OutboxClusterMachine::class, minLength: 0, maxLength: 120)];
     }
 }

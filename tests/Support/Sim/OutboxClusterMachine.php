@@ -148,6 +148,10 @@ final class OutboxClusterMachine
             } catch (\Throwable $e) {
                 $this->trace->add('takeover threw: ' . $e->getMessage());
             }
+
+            // The slow worker goes on within this very step: what it undoes
+            // now is gone before an invariant could see it.
+            $this->notePublished();
         });
     }
 
@@ -296,6 +300,11 @@ final class OutboxClusterMachine
             }
         }
 
+        $this->notePublished();
+    }
+
+    private function notePublished(): void
+    {
         foreach ($this->storage->inner as $message) {
             if ($message->getStatus() === OutboxStatus::Published) {
                 $this->published[$message->getId()] = true;
@@ -360,7 +369,7 @@ final class OutboxClusterMachine
         $this->faults->disarm();
         $this->publisher->disarm();
 
-        (new Drain(maxRounds: 4 * self::MAX_ATTEMPTS))->run(
+        (new Drain(maxRounds: 4 * self::MAX_ATTEMPTS + \count($this->recorded)))->run(
             fn(): bool => $this->unsettled() === [],
             function (): void {
                 $this->releaseStale();
