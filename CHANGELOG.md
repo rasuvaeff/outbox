@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 — 2026-12-31
 
+- **Fixed:** a logger that throws no longer stops delivery. An exhausted message was logged before it was marked `Failed`, so with a failing logger the whole batch stayed `Processing`; a failure of the logger could also replace the exception that aborted the batch. Exceptions of the logger are dropped now (#6).
+- **Fixed:** a message delivered on its last attempt was stored as `Failed` when `markPublished()` failed once. The acknowledgement gets a second try before the attempt is recorded as a failed one, which also saves a repeated delivery on the earlier attempts (#6).
 - **Tests:** the simulation sees a `Published` message moved back within the step that published it, and runs up to 120 steps instead of 40. No defect found in the package.
 
 ## 1.0.0 — 2026-12-25
