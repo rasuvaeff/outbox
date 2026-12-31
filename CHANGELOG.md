@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 — 2026-12-31
+
+- The documentation of `releaseStaleClaims()` says that the retry policy does not cap how often a released message comes back, and README shows how to take out a message that kills its worker. No change in behaviour.
+
 ## 1.0.1 — 2026-12-31
 
 - **Fixed:** a logger that throws no longer stops delivery. An exhausted message was logged before it was marked `Failed`, so with a failing logger the whole batch stayed `Processing`; a failure of the logger could also replace the exception that aborted the batch. Exceptions of the logger are dropped now (#6).
