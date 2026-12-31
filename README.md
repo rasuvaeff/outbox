@@ -519,8 +519,9 @@ attempts), so nothing is left in `Processing` for a human to find with raw SQL.
 
 The same applies when the storage — not the publisher — is what fails. If
 `markPublished()` throws after `publish()` succeeded, the message reached its
-consumer and only the record of that did not: it goes back to `Pending` and a
-later run publishes it again. **This package delivers at least once**, and the
+consumer and only the record of that did not. The acknowledgement gets a second
+try; if that fails too, the message goes back to `Pending` and a later run
+publishes it again. **This package delivers at least once**, and the
 message id is what a consumer deduplicates on; leaving the row `Processing`
 instead would be a row nothing in this API can move. That branch logs
 `Outbox message was published but could not be marked published`, not the
@@ -545,7 +546,8 @@ guarantee is that its own failures are logged
 (`Failed to persist an outbox message while aborting the batch`,
 `Failed to release a claimed outbox message`) rather than thrown — the
 exception you catch is always the one that aborted the batch, never a symptom
-raised while reacting to it.
+raised while reacting to it. A logger that throws changes nothing either: its
+exceptions are dropped.
 
 ```php
 $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);

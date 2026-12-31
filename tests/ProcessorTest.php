@@ -433,6 +433,43 @@ final class ProcessorTest
         Assert::same($storage->getById('msg-2')?->getAttempts(), 0);
     }
 
+    public function aLoggerThatFailsChangesNothing(): void
+    {
+        $logger = Understudy::for(LoggerInterface::class);
+        when(fn() => $logger->warning(Arg::any(), Arg::any()))->throws(new \LogicException('log file is not writable'));
+        when(fn() => $logger->error(Arg::any(), Arg::any()))->throws(new \LogicException('log file is not writable'));
+        [$storage] = $this->spiedStorage();
+        $processor = new Processor(
+            storage: $storage,
+            publisher: $this->publisher,
+            retryPolicy: new RetryPolicy(maxAttempts: 3, delaySeconds: 0),
+            clock: $this->clock,
+            logger: $logger,
+        );
+
+        $storage->save(OutboxMessageBuilder::create()->withId('exhausted')->withStatus(OutboxStatus::Pending)->withAttempts(3)->build());
+        $storage->save(OutboxMessageBuilder::create()->withId('fresh')->withStatus(OutboxStatus::Pending)->build());
+
+        $result = $processor->process();
+
+        Assert::same([$result->published, $result->failed], [1, 1]);
+        Assert::same($storage->getById('exhausted')?->getStatus(), OutboxStatus::Failed);
+        Assert::same($storage->getById('fresh')?->getStatus(), OutboxStatus::Published);
+
+        $storage->save(OutboxMessageBuilder::create()->withId('next')->withStatus(OutboxStatus::Pending)->build());
+        $this->throwOnEveryPublish(new \RuntimeException('connection reset'));
+        $thrown = null;
+
+        try {
+            $processor->process();
+        } catch (\Throwable $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->getMessage(), 'connection reset');
+        Assert::same($storage->getById('next')?->getStatus(), OutboxStatus::Pending);
+    }
+
     public function doesNotBlameThePublisherWhenMarkingPublishedFails(): void
     {
         // The old shape ran markPublished() inside the publisher's try, so a

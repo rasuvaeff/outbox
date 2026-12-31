@@ -96,7 +96,8 @@ final class ProcessorOneShotFaultTest
         yield 'terminal publish failure, markFailed fails' => [0, true, 'terminal', 'markFailed', InjectedFault::class, OutboxStatus::Failed, 1];
         yield 'last retryable attempt, markFailed fails' => [2, true, 'retryable', 'markFailed', InjectedFault::class, OutboxStatus::Failed, 3];
         yield 'claimed exhausted, markFailed fails' => [3, true, null, 'markFailed', InjectedFault::class, OutboxStatus::Failed, 3];
-        yield 'published, markPublished fails' => [0, true, null, 'markPublished', InjectedFault::class, OutboxStatus::Pending, 1];
+        yield 'published, markPublished fails' => [0, true, null, 'markPublished', InjectedFault::class, OutboxStatus::Published, 1];
+        yield 'published on the last attempt, markPublished fails' => [2, true, null, 'markPublished', InjectedFault::class, OutboxStatus::Published, 3];
         yield 'publisher bug, the only release fails' => [0, true, 'bug', 'release', \LogicException::class, OutboxStatus::Pending, 1];
     }
 

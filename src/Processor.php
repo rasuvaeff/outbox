@@ -68,7 +68,8 @@ final readonly class Processor
      * `Processing` until it comes back and someone moves them. What the abort
      * path does guarantee is that its own failures are logged rather than
      * thrown — the caller receives the exception that aborted the batch, never
-     * one raised while reacting to it.
+     * one raised while reacting to it. A logger that throws changes nothing
+     * either: its exceptions are dropped.
      *
      * @throws \Throwable whatever the publisher threw that was not a
      *                    {@see PublishException}, or whatever the storage threw
@@ -119,7 +120,7 @@ final readonly class Processor
                 try {
                     $this->publisher->publish($message);
                 } catch (PublishException $e) {
-                    $this->logger->warning('Failed to publish outbox message', [
+                    $this->warn('Failed to publish outbox message', [
                         'messageId' => $message->getId(),
                         'attempts' => $message->getAttempts(),
                         'terminal' => $e->isTerminal(),
@@ -144,7 +145,7 @@ final readonly class Processor
                     // A publisher that lets something other than
                     // PublishException escape is a bug, and this method rethrows
                     // it rather than pretending the delivery merely failed.
-                    $this->logger->error('Outbox publisher threw an unexpected exception', [
+                    $this->error('Outbox publisher threw an unexpected exception', [
                         'messageId' => $message->getId(),
                         'attempts' => $message->getAttempts(),
                         'exception' => $e::class,
@@ -154,6 +155,10 @@ final readonly class Processor
                     throw $e;
                 }
 
+                $settle = function () use ($attempted): void {
+                    $this->acknowledgeAgain($attempted);
+                };
+
                 try {
                     $this->storage->markPublished($message);
                 } catch (\Throwable $e) {
@@ -161,12 +166,13 @@ final readonly class Processor
                     // did not. Blaming the publisher here sends an operator to
                     // debug the wrong component during a storage incident.
                     //
-                    // The message goes back to Pending and a later run will
-                    // publish it again: this package delivers at least once, and
-                    // the message id is the consumer's deduplication key. The
-                    // alternative — leaving it Processing — is a row nothing in
-                    // this API can move.
-                    $this->logger->error('Outbox message was published but could not be marked published', [
+                    // The acknowledgement gets a second try below. If that one
+                    // fails too, the message goes back to Pending and a later
+                    // run will publish it again: this package delivers at least
+                    // once, and the message id is the consumer's deduplication
+                    // key. The alternative — leaving it Processing — is a row
+                    // nothing in this API can move.
+                    $this->error('Outbox message was published but could not be marked published', [
                         'messageId' => $message->getId(),
                         'attempts' => $message->getAttempts(),
                         'exception' => $e::class,
@@ -241,6 +247,20 @@ final readonly class Processor
     }
 
     /**
+     * A delivered message whose acknowledgement failed: the same write once
+     * more, or a deadlock on the last attempt would leave a delivered message
+     * `Failed`. Only when it fails again is the attempt recorded as any other.
+     */
+    private function acknowledgeAgain(OutboxMessage $message): void
+    {
+        try {
+            $this->storage->markPublished($message);
+        } catch (\Throwable) {
+            $this->persistFailure($message);
+        }
+    }
+
+    /**
      * Records the current message's outcome on a batch that is already
      * aborting. The write gets a second try: the first one failing is how the
      * batch got here, and a single failed call is not a storage that is down.
@@ -293,7 +313,7 @@ final readonly class Processor
 
             return true;
         } catch (\Throwable $e) {
-            $this->logger->error($failure, [
+            $this->error($failure, [
                 'messageId' => $message->getId(),
                 'exception' => $e::class,
                 'error' => $e->getMessage(),
@@ -320,7 +340,7 @@ final readonly class Processor
 
     private function terminateExhausted(OutboxMessage $message): void
     {
-        $this->logger->warning('Outbox message exhausted its retries', [
+        $this->warn('Outbox message exhausted its retries', [
             'messageId' => $message->getId(),
             'attempts' => $message->getAttempts(),
         ]);
@@ -350,10 +370,41 @@ final readonly class Processor
 
     private function logLostClaim(OutboxMessage $message, string $write): void
     {
-        $this->logger->warning('Outbox message claim was lost before its outcome was recorded', [
+        $this->warn('Outbox message claim was lost before its outcome was recorded', [
             'messageId' => $message->getId(),
             'attempts' => $message->getAttempts(),
             'write' => $write,
         ]);
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    private function warn(string $message, array $context): void
+    {
+        $this->log(fn() => $this->logger->warning($message, $context));
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    private function error(string $message, array $context): void
+    {
+        $this->log(fn() => $this->logger->error($message, $context));
+    }
+
+    /**
+     * A logger that fails must not decide what happens to a message: an
+     * exception here would leave claimed messages `Processing`, or replace the
+     * one that aborted the batch.
+     *
+     * @param Closure(): void $write
+     */
+    private function log(Closure $write): void
+    {
+        try {
+            $write();
+        } catch (\Throwable) {
+        }
     }
 }
